@@ -172,6 +172,12 @@ pub fn run() -> glib::ExitCode {
             standalone,
         );
         zw.spawn_tab(cwd, exec_cmd);
+        // Benchmark hook: open extra tabs at startup (ZENTERM_BENCH_TABS=N).
+        if let Some(n) = std::env::var("ZENTERM_BENCH_TABS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            for _ in 1..n {
+                zw.spawn_tab(None, None);
+            }
+        }
         zw.window.present();
         let zw_focus = zw.clone();
         glib::idle_add_local_once(move || {
