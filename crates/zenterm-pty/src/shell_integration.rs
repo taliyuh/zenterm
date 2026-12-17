@@ -17,23 +17,21 @@ if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
   ZENTERM_SHELL_INTEGRATION_LOADED=1
   __zenterm_in_cmd=0
+  __zenterm_ready=0
 
   __zenterm_osc7() {
     local p="$PWD"
     printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "$p"
   }
 
-  __zenterm_preexec() {
-    [ "$__zenterm_in_cmd" -eq 1 ] && return
-    case "$BASH_COMMAND" in
-      __zenterm_precmd*) return ;;
-    esac
+  __zenterm_mark_exec() {
     __zenterm_in_cmd=1
     printf '\e]133;C\a'
   }
 
   __zenterm_precmd() {
     local ec=$?
+    __zenterm_ready=0
     if [ "$__zenterm_in_cmd" -eq 1 ]; then
       printf '\e]133;D;%s\a' "$ec"
       __zenterm_in_cmd=0
@@ -42,14 +40,31 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
     printf '\e]133;A\a'
   }
 
-  if [[ "${PROMPT_COMMAND:-}" != *"__zenterm_precmd"* ]]; then
-    if [ -n "${PROMPT_COMMAND:-}" ]; then
-      PROMPT_COMMAND="__zenterm_precmd;${PROMPT_COMMAND}"
-    else
-      PROMPT_COMMAND="__zenterm_precmd"
+  if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
+    # bash-preexec owns the DEBUG trap (used by WezTerm's integration,
+    # starship, atuin, ...): register through its hooks instead of fighting it.
+    preexec_functions+=(__zenterm_mark_exec)
+    precmd_functions+=(__zenterm_precmd)
+  else
+    # Only commands typed at the prompt count: the trap ignores everything run
+    # from PROMPT_COMMAND (e.g. a prompt theme) until it has finished.
+    __zenterm_preexec() {
+      [ "$__zenterm_ready" = 1 ] || return
+      [ "$__zenterm_in_cmd" -eq 1 ] && return
+      __zenterm_ready=0
+      __zenterm_mark_exec
+    }
+    if [[ "${PROMPT_COMMAND[*]:-}" != *"__zenterm_precmd"* ]]; then
+      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        # bash >= 5.1 runs every element of a PROMPT_COMMAND array (systemd's
+        # profile.d appends one): put ours first and the ready flag last.
+        PROMPT_COMMAND=(__zenterm_precmd "${PROMPT_COMMAND[@]}" '__zenterm_ready=1')
+      else
+        PROMPT_COMMAND="__zenterm_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"$'\n''__zenterm_ready=1'
+      fi
     fi
+    trap '[[ "$BASH_COMMAND" == "__zenterm_ready=1" ]] || __zenterm_preexec' DEBUG
   fi
-  trap '__zenterm_preexec' DEBUG
 fi
 "#;
 
