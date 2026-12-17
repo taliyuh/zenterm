@@ -34,6 +34,38 @@ mod tests {
     }
 
     #[test]
+    fn firewall_fast_path_matches_bytewise_processing() {
+        let pieces: &[&[u8]] = &[
+            b"hello ", b"\r\n", b"\t", b"\x1b[31m", b"\x1b[0m", b"\x07", b"\x1b]2;title\x07",
+            "\u{276F}".as_bytes(), "\u{1F680}".as_bytes(), "\u{9C}".as_bytes(), b"\x9b", b"\x9d",
+            b"\xc3", b"\x80", b"\x1b]8;;https://x.y\x1b\\", b"\x1b[21t", b"\x7f", b"\x00", b"\x1b",
+            "\u{0441}\u{043B}".as_bytes(), b"\x1b]133;A\x07", b"\x1bP$qm\x1b\\",
+        ];
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        for _ in 0..300 {
+            let mut stream = Vec::new();
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                stream.extend_from_slice(pieces[(seed % pieces.len() as u64) as usize]);
+            }
+            let mut whole = SecurityAndExtensionFilter::new(SecurityConfig::default());
+            let (out_a, ev_a) = whole.process(&stream);
+            let mut bytewise = SecurityAndExtensionFilter::new(SecurityConfig::default());
+            let mut out_b = Vec::new();
+            let mut ev_b = Vec::new();
+            for &b in &stream {
+                let (o, e) = bytewise.process(&[b]);
+                out_b.extend(o);
+                ev_b.extend(e);
+            }
+            assert_eq!(out_a, out_b, "stream {stream:?}");
+            assert_eq!(ev_a, ev_b, "stream {stream:?}");
+        }
+    }
+
+    #[test]
     fn firewall_blocks_xtwinops_and_decrqss() {
         let mut fw = SecurityAndExtensionFilter::new(SecurityConfig::default());
         let (out, events) = fw.process(b"\x1b[21t\x1b[18t\x1bP$qm\x1b\\ok");
@@ -112,6 +144,40 @@ mod tests {
         assert!(s.bracketed_paste_enabled());
         let safe_multi = s.inspect_paste("line1\nline2");
         assert!(!safe_multi.requires_confirmation);
+    }
+
+    #[test]
+    fn search_and_quick_select_report_exact_columns() {
+        let mut s = make_session();
+        s.feed("ab error ✓ x 7f3a2c1\r\n".as_bytes());
+        let q = SearchQuery { pattern: "error".into(), case_sensitive: false, regex: false, whole_word: false };
+        let m = s.search(&q).unwrap();
+        let m = m.iter().find(|m| m.line == 0).expect("match on line 0");
+        assert_eq!((m.start_col, m.end_col), (3, 7));
+        let after_utf8 = SearchQuery { pattern: "x".into(), case_sensitive: true, regex: false, whole_word: false };
+        let m = s.search(&after_utf8).unwrap();
+        assert_eq!((m[0].start_col, m[0].end_col), (11, 11));
+        let qs = s.find_quick_select_matches();
+        let sha = qs.iter().find(|m| m.kind == QuickSelectKind::GitSha).unwrap();
+        assert_eq!((sha.start_col, sha.end_col), (13, 19));
+    }
+
+    #[test]
+    fn snapshot_marks_search_highlights_on_exact_cells() {
+        let mut s = make_session();
+        s.feed(b"one two\r\nthree two\r\n");
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        let q = SearchQuery { pattern: "two".into(), case_sensitive: true, regex: false, whole_word: false };
+        let matches = s.search(&q).unwrap();
+        assert_eq!(matches.len(), 2);
+        let snap = s.snapshot(&theme, Some(&matches), Some(1));
+        let hl: Vec<(usize, usize, bool)> = snap
+            .cells
+            .iter()
+            .filter(|c| c.search_match)
+            .map(|c| (c.row, c.col, c.search_current))
+            .collect();
+        assert_eq!(hl, vec![(0, 4, false), (0, 5, false), (0, 6, false), (1, 6, true), (1, 7, true), (1, 8, true)]);
     }
 
     #[test]

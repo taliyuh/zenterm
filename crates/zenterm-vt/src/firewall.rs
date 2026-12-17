@@ -32,6 +32,32 @@ pub struct SecurityAndExtensionFilter {
     local_hostname: String,
 }
 
+/// Length of the leading run of bytes that pass through the ground state
+/// unchanged and emit no events: printable ASCII, TAB/LF/CR/BS, and whole
+/// UTF-8 sequences (whose continuation bytes may look like C1 controls).
+fn plain_run_len(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t' | 0x08) {
+            i += 1;
+            continue;
+        }
+        let need = utf8_lead_len(b) as usize;
+        if need == 0 || i + need >= bytes.len() {
+            // Not a UTF-8 lead, or a sequence split across reads: let the
+            // state machine handle it so continuation tracking stays exact.
+            break;
+        }
+        if bytes[i + 1..=i + need].iter().all(|c| (0x80..=0xBF).contains(c)) {
+            i += need + 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn utf8_lead_len(b: u8) -> u8 {
     match b {
         0xC2..=0xDF => 1,
@@ -68,8 +94,22 @@ impl SecurityAndExtensionFilter {
     pub fn process_with_offsets(&mut self, input: &[u8]) -> (Vec<u8>, Vec<(usize, VtEvent)>) {
         let mut out = Vec::with_capacity(input.len());
         let mut events: Vec<(usize, VtEvent)> = Vec::new();
+        let mut i = 0;
 
-        for &b in input {
+        while i < input.len() {
+            // Fast path: in ground state, copy runs of plain bytes (printable
+            // ASCII, TAB/LF/CR, and complete-or-continuing UTF-8 text) in bulk.
+            // Only ESC, BEL, other C0 and C1 introducers need the state machine.
+            if self.state == State::Ground && self.utf8_remaining == 0 {
+                let run = plain_run_len(&input[i..]);
+                if run > 0 {
+                    out.extend_from_slice(&input[i..i + run]);
+                    i += run;
+                    continue;
+                }
+            }
+            let b = input[i];
+            i += 1;
             let mut local_events = Vec::new();
             let is_utf8_cont = match self.state {
                 State::Ground | State::Osc | State::Dcs | State::Apc => {

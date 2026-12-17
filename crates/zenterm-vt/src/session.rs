@@ -7,13 +7,32 @@ use crate::types::{
 };
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacCursorShape, NamedColor, Processor, Rgb};
-use regex::RegexBuilder;
-use std::sync::{Arc, Mutex};
+use regex::{Regex, RegexBuilder};
+use std::sync::{Arc, LazyLock, Mutex};
+
+static URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).expect("url regex"));
+
+static QUICK_SELECT_RES: LazyLock<Vec<(QuickSelectKind, Regex)>> = LazyLock::new(|| {
+    [
+        (QuickSelectKind::Url, r#"https?://[^\s<>\[\]()'"`]+"#),
+        (
+            QuickSelectKind::Uuid,
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        ),
+        (QuickSelectKind::IpAddr, r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"),
+        (QuickSelectKind::Path, r"(?:~|/|\./|\.\./)[A-Za-z0-9._/\-~]+"),
+        (QuickSelectKind::GitSha, r"\b[0-9a-f]{7,40}\b"),
+    ]
+    .into_iter()
+    .filter_map(|(k, p)| Regex::new(p).ok().map(|r| (k, r)))
+    .collect()
+});
 use zenterm_config::{PasteConfig, PasteGuardMode, SecurityConfig, ThemePalette};
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +216,16 @@ impl TerminalSession {
         self.dirty = true;
     }
 
+    /// Number of scrollback lines currently held (cheap; no snapshot needed).
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Lines scrolled back from the bottom (0 = live view).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
     pub fn cols(&self) -> usize {
         self.term.columns()
     }
@@ -364,6 +393,11 @@ impl TerminalSession {
         let mut cells = Vec::with_capacity(cols * rows);
         let mut edge_bg: Option<[u8; 3]> = None;
 
+        // Search matches are produced in line order; look up each viewport
+        // line's matches once instead of scanning all matches per cell.
+        let mut cur_line = i32::MIN;
+        let mut line_matches: (usize, usize) = (0, 0);
+
         for indexed in content.display_iter {
             let pt = indexed.point;
             let row = (pt.line.0 + display_offset as i32) as usize;
@@ -391,8 +425,15 @@ impl TerminalSession {
             let mut is_match = false;
             let mut is_current = false;
             if let Some(matches) = active_search {
-                for (idx, m) in matches.iter().enumerate() {
-                    if m.line == pt.line.0 && col >= m.start_col && col <= m.end_col {
+                if pt.line.0 != cur_line {
+                    cur_line = pt.line.0;
+                    let lo = matches.partition_point(|m| m.line < cur_line);
+                    let hi = lo + matches[lo..].partition_point(|m| m.line == cur_line);
+                    line_matches = (lo, hi);
+                }
+                for idx in line_matches.0..line_matches.1 {
+                    let m = &matches[idx];
+                    if col >= m.start_col && col <= m.end_col {
                         is_match = true;
                         if current_match_idx == Some(idx) {
                             is_current = true;
@@ -491,24 +532,20 @@ impl TerminalSession {
         let bottommost = self.term.bottommost_line().0;
         let cols = self.term.columns();
         let mut matches = Vec::new();
+        let mut text = String::with_capacity(cols * 4);
+        let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols * 4 + 1);
 
         for l in topmost..=bottommost {
             let row = &grid[Line(l)];
-            let mut text = String::with_capacity(cols);
-            let mut byte_to_col = Vec::with_capacity(cols + 1);
+            text.clear();
+            byte_to_col.clear();
             for c_idx in 0..cols {
                 let cell = &row[Column(c_idx)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                {
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                     continue;
                 }
-                let byte_start = text.len();
                 text.push(cell.c);
-                while byte_to_col.len() <= text.len() {
-                    byte_to_col.push(c_idx);
-                }
-                let _ = byte_start;
+                byte_to_col.resize(text.len(), c_idx);
             }
             for m in re.find_iter(&text) {
                 if m.start() < byte_to_col.len() && m.end() > 0 {
@@ -531,26 +568,7 @@ impl TerminalSession {
         let rows = self.term.screen_lines();
         let cols = self.term.columns();
 
-        let patterns: [(QuickSelectKind, &str); 5] = [
-            (QuickSelectKind::Url, r#"https?://[^\s<>\[\]()'"`]+"#),
-            (
-                QuickSelectKind::Uuid,
-                r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
-            ),
-            (
-                QuickSelectKind::IpAddr,
-                r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b",
-            ),
-            (
-                QuickSelectKind::Path,
-                r"(?:~|/|\./|\.\./)[A-Za-z0-9._/\-~]+",
-            ),
-            (QuickSelectKind::GitSha, r"\b[0-9a-f]{7,40}\b"),
-        ];
-        let compiled: Vec<_> = patterns
-            .iter()
-            .filter_map(|(k, p)| regex::Regex::new(p).ok().map(|r| (*k, r)))
-            .collect();
+        let compiled = &*QUICK_SELECT_RES;
 
         let mut raw_matches = Vec::new();
         for row_idx in 0..rows {
@@ -564,13 +582,11 @@ impl TerminalSession {
                     continue;
                 }
                 text.push(cell.c);
-                while byte_to_col.len() <= text.len() {
-                    byte_to_col.push(c_idx);
-                }
+                byte_to_col.resize(text.len(), c_idx);
             }
 
             let mut occupied = vec![false; cols];
-            for (kind, re) in &compiled {
+            for (kind, re) in compiled {
                 for m in re.find_iter(&text) {
                     if m.start() >= byte_to_col.len() || m.end() == 0 {
                         continue;
@@ -872,8 +888,7 @@ impl TerminalSession {
             text.push(row_ref[Column(c)].c);
         }
         let target_byte = col_bytes.get(col).copied()?;
-        let re = regex::Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).ok()?;
-        for m in re.find_iter(&text) {
+        for m in URL_RE.find_iter(&text) {
             if target_byte >= m.start() && target_byte < m.end() {
                 return Some(m.as_str().to_string());
             }
@@ -1055,6 +1070,3 @@ fn generate_hint_labels(count: usize) -> Vec<String> {
     labels
 }
 
-// Keep Boundary used to suppress dead-code lint if needed
-const _: fn(Boundary) = |_| {};
-const _: fn(Direction) = |_| {};
