@@ -629,10 +629,18 @@ fn run_self_test(zw: ZenWindow, screenshot_path: Option<String>) {
             "SELF_TEST_PRE topbar_height={topbar_h} has_focus={has_focus} renderer={renderer_ok} fb_size={fb_size:?} render_before={render_before}"
         );
 
-        pane.send_text_as_keystrokes("echo ZENTERM_TYPING_WORKS\r");
+        // Optional overrides, e.g. to exercise a slow command:
+        // ZENTERM_SELF_TEST_INPUT='sleep 2; echo ZENTERM_TYPING_WORKS' ZENTERM_SELF_TEST_DELAY_MS=3000
+        let input = std::env::var("ZENTERM_SELF_TEST_INPUT")
+            .unwrap_or_else(|_| "echo ZENTERM_TYPING_WORKS".to_string());
+        pane.send_text_as_keystrokes(&format!("{input}\r"));
+        let delay_ms = std::env::var("ZENTERM_SELF_TEST_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600);
 
         let zw2 = zw.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
             let (has_focus2, renderer_ok2, fb_size2, render_after, scrollback) =
                 pane.debug_stats();
             let typed_present = scrollback.contains("ZENTERM_TYPING_WORKS");

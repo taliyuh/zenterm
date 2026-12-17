@@ -2134,6 +2134,7 @@ dependencies = [
  "alacritty_terminal",
  "base64",
  "flate2",
+ "memchr",
  "png",
  "regex",
  "tracing",

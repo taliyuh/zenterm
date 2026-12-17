@@ -212,6 +212,9 @@ pub struct TerminalConfig {
     pub padding_y: u16,
     pub initial_cols: u16,
     pub initial_rows: u16,
+    /// Show how long a command took, next to the following prompt, when it
+    /// ran at least this many seconds (needs shell integration). 0 = off.
+    pub command_duration_threshold_secs: u64,
 }
 
 impl Default for TerminalConfig {
@@ -226,6 +229,7 @@ impl Default for TerminalConfig {
             padding_y: 10,
             initial_cols: 120,
             initial_rows: 32,
+            command_duration_threshold_secs: 3,
         }
     }
 }

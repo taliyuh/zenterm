@@ -196,13 +196,16 @@ impl ZenPane {
         scrollbar.set_vexpand(true);
         root.add_overlay(&scrollbar);
 
-        let session = TerminalSession::new(
+        let mut session = TerminalSession::new(
             cols,
             rows,
             config.terminal.scrollback_lines,
             config.security.clone(),
             config.paste.clone(),
         );
+        session.set_command_duration_threshold(Duration::from_secs(
+            config.terminal.command_duration_threshold_secs,
+        ));
         let fonts = FontEngine::shared(config.font.clone(), 1.0, is_dark);
 
         let pane_id = NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed);
@@ -503,6 +506,9 @@ impl ZenPane {
             st.is_dark = is_dark;
             st.session
                 .update_configs(config.security.clone(), config.paste.clone());
+            st.session.set_command_duration_threshold(Duration::from_secs(
+                config.terminal.command_duration_threshold_secs,
+            ));
             let scale = self.gl_area.scale_factor() as f64;
             sync_fonts(&mut st, scale);
         }

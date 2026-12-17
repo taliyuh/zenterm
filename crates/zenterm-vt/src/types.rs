@@ -88,6 +88,14 @@ pub struct CursorSnapshot {
     pub visible: bool,
 }
 
+/// A note drawn right-aligned on a viewport row (e.g. "took 12.4s").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowAnnotation {
+    pub row: usize,
+    pub text: String,
+    pub failed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderSnapshot {
     pub cols: usize,
@@ -99,6 +107,7 @@ pub struct RenderSnapshot {
     pub alt_screen: bool,
     pub edge_bg: Option<[u8; 3]>,
     pub images: Vec<crate::images::VisibleImage>,
+    pub annotations: Vec<RowAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

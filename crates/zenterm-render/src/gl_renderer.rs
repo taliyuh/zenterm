@@ -331,6 +331,39 @@ impl TerminalRenderer {
             base += row_cells.len();
         }
 
+        // Command-duration notes, right-aligned on their prompt line, drawn only
+        // where that part of the line is empty (never over text or a TUI).
+        let note_start = shaped_glyphs.len();
+        let mut note_colors: Vec<(usize, [f32; 4])> = Vec::new();
+        if !snapshot.alt_screen && snapshot.cells.len() == snapshot.cols * snapshot.rows {
+            for note in &snapshot.annotations {
+                let len = note.text.chars().count();
+                let Some(start_col) = snapshot.cols.checked_sub(len + 1) else {
+                    continue;
+                };
+                if note.row >= snapshot.rows || start_col < 4 {
+                    continue;
+                }
+                let row_cells = &snapshot.cells[note.row * snapshot.cols..(note.row + 1) * snapshot.cols];
+                let free = row_cells[start_col - 2..].iter().all(|c| {
+                    (c.c == ' ' || c.c == '\0')
+                        && c.zerowidth.is_empty()
+                        && c.default_bg
+                        && !c.selected
+                        && !c.search_match
+                });
+                if !free {
+                    continue;
+                }
+                let base = if note.failed { theme.error.dot } else { theme.fg };
+                let rgb = mix_rgb([base.r, base.g, base.b], [theme.bg.r, theme.bg.g, theme.bg.b], 0.5);
+                let color = [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0];
+                let before = shaped_glyphs.len();
+                fonts.shape_label_into(&note.text, note.row, start_col, false, &mut shaped_glyphs);
+                note_colors.push((shaped_glyphs.len() - before, color));
+            }
+        }
+
         // Upload only the atlas rows that changed
         self.sync_atlases(gl, fonts);
 
@@ -339,7 +372,31 @@ impl TerminalRenderer {
         let colw = fonts.color_atlas.width.max(1) as f32;
         let colh = fonts.color_atlas.height.max(1) as f32;
 
-        for g in &shaped_glyphs {
+        let mut note_iter = note_colors.iter().flat_map(|&(n, c)| std::iter::repeat_n(c, n));
+        for (gi, g) in shaped_glyphs.iter().enumerate() {
+            if gi >= note_start {
+                let Some(color) = note_iter.next() else { break };
+                let gx = ox as f32 + g.col as f32 * cw + g.entry.bearing_x as f32;
+                let gy = oy as f32 + g.row as f32 * ch + metrics.baseline as f32 - g.entry.bearing_y as f32;
+                let (atlas_w, atlas_h, verts) = if g.entry.is_color {
+                    (colw, colh, &mut color_verts)
+                } else {
+                    (mw, mh, &mut mono_verts)
+                };
+                push_tex_quad(
+                    verts,
+                    gx,
+                    gy,
+                    g.entry.width as f32,
+                    g.entry.height as f32,
+                    g.entry.x as f32 / atlas_w,
+                    g.entry.y as f32 / atlas_h,
+                    (g.entry.x + g.entry.width) as f32 / atlas_w,
+                    (g.entry.y + g.entry.height) as f32 / atlas_h,
+                    color,
+                );
+                continue;
+            }
             if g.entry.width == 0 || g.entry.height == 0 {
                 continue;
             }

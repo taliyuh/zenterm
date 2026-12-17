@@ -180,6 +180,88 @@ mod tests {
         assert_eq!(hl, vec![(0, 4, false), (0, 5, false), (0, 6, false), (1, 6, true), (1, 7, true), (1, 8, true)]);
     }
 
+    fn run_timed_command(s: &mut TerminalSession, prompt: &str, sleep_ms: u64, exit: i32) {
+        s.feed(b"\x1b]133;C\x07output\r\n");
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        s.feed(format!("\x1b]133;D;{exit}\x07\x1b]133;A\x07{prompt}\r\n$ ").as_bytes());
+    }
+
+    fn row_text(snap: &RenderSnapshot, row: usize) -> String {
+        snap.cells.iter().filter(|c| c.row == row).map(|c| c.c).collect::<String>()
+    }
+
+    #[test]
+    fn long_command_gets_duration_note_on_next_prompt() {
+        let mut s = TerminalSession::new(80, 24, 50, SecurityConfig::default(), PasteConfig::default());
+        s.set_command_duration_threshold(std::time::Duration::from_millis(20));
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+
+        run_timed_command(&mut s, "fast-prompt", 0, 0);
+        run_timed_command(&mut s, "slow-prompt", 40, 2);
+        let snap = s.snapshot(&theme, None, None);
+        assert_eq!(snap.annotations.len(), 1, "{:?}", snap.annotations);
+        let note = &snap.annotations[0];
+        assert!(row_text(&snap, note.row).starts_with("slow-prompt"));
+        assert!(note.text.starts_with("took ") && note.text.ends_with("exit 2"), "{}", note.text);
+        assert!(note.failed);
+        // The anchor is invisible: not a hoverable/clickable link.
+        assert!(snap.cells.iter().all(|c| c.hyperlink_uri.is_none()));
+        assert_eq!(s.hyperlink_at(0, note.row), None);
+
+        // Push far more lines than the 50-line scrollback holds: the note must
+        // stay on its prompt while it is visible, then go away with it.
+        for i in 0..20 {
+            s.feed(format!("filler {i}\r\n").as_bytes());
+        }
+        let snap = s.snapshot(&theme, None, None);
+        let note = &snap.annotations[0];
+        assert!(row_text(&snap, note.row).starts_with("slow-prompt"));
+        for i in 0..200 {
+            s.feed(format!("filler {i}\r\n").as_bytes());
+        }
+        s.scroll_display(10_000);
+        let snap = s.snapshot(&theme, None, None);
+        for a in &snap.annotations {
+            assert!(row_text(&snap, a.row).starts_with("slow-prompt"));
+        }
+    }
+
+    #[test]
+    fn duration_note_lands_on_path_line_of_two_line_prompt() {
+        let mut s = make_session();
+        s.set_command_duration_threshold(std::time::Duration::from_millis(10));
+        s.feed(b"\x1b]133;C\x07building\r\n");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Starship-style: blank line, bold path line, then the prompt char.
+        s.feed("\x1b]133;D;0\x07\x1b]133;A\x07\r\n\x1b[1;36m~/zen_terminal\x1b[0m\r\n\x1b[1;32m\u{276F}\x1b[0m ".as_bytes());
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        let snap = s.snapshot(&theme, None, None);
+        assert_eq!(snap.annotations.len(), 1, "{:?}", snap.annotations);
+        assert!(row_text(&snap, snap.annotations[0].row).starts_with("~/zen_terminal"));
+        assert!(!snap.annotations[0].failed);
+        // Typing the next command doesn't move or duplicate it.
+        s.feed(b"echo hi");
+        assert_eq!(s.snapshot(&theme, None, None).annotations.len(), 1);
+    }
+
+    #[test]
+    fn duration_note_disabled_with_zero_threshold() {
+        let mut s = make_session();
+        s.set_command_duration_threshold(std::time::Duration::ZERO);
+        run_timed_command(&mut s, "p", 5, 0);
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        assert!(s.snapshot(&theme, None, None).annotations.is_empty());
+    }
+
+    #[test]
+    fn formats_durations() {
+        use std::time::Duration;
+        assert_eq!(format_duration(Duration::from_millis(4210)), "4.2s");
+        assert_eq!(format_duration(Duration::from_secs(42)), "42s");
+        assert_eq!(format_duration(Duration::from_secs(187)), "3m 07s");
+        assert_eq!(format_duration(Duration::from_secs(3900)), "1h 05m");
+    }
+
     #[test]
     fn quick_select_finds_urls_and_shas() {
         let mut s = make_session();

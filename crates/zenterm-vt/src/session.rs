@@ -2,7 +2,8 @@ use crate::firewall::SecurityAndExtensionFilter;
 use crate::images::{ImageStore, DEFAULT_IMAGE_BUDGET_BYTES};
 use crate::types::{
     CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, Modifiers,
-    PasteFlag, PasteSafetyReport, QuickSelectKind, QuickSelectMatch, RenderSnapshot,
+    PasteFlag, PasteSafetyReport, PromptMark, QuickSelectKind, QuickSelectMatch, RenderSnapshot,
+    RowAnnotation,
     SearchMatch, SearchQuery, SemanticZoneTracker, TermKey, VtEvent,
 };
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
@@ -13,7 +14,17 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacCursorShape, NamedColor, Processor, Rgb};
 use regex::{Regex, RegexBuilder};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// URI scheme of the invisible OSC 8 marker zenterm puts on a prompt to anchor
+/// its "took Ns" note. Being a hyperlink, the marker travels with the text
+/// through scrolling, scrollback rotation, reflow and clears. Never shown,
+/// hovered or opened as a link.
+const MARK_SCHEME: &str = "zenterm-mark:";
+const MARK_ID_PREFIX: &str = "zt";
+const MAX_ANNOTATIONS: usize = 1024;
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).expect("url regex"));
@@ -96,6 +107,14 @@ pub struct TerminalSession {
     pub images: ImageStore,
     paste_cfg: PasteConfig,
     dirty: bool,
+    /// Commands running at least this long get a duration note (0 = off).
+    duration_threshold: Duration,
+    command_started: Option<Instant>,
+    /// Note waiting for the next prompt to be printed.
+    pending_note: Option<u32>,
+    note_marker_open: bool,
+    next_note_id: u32,
+    notes: HashMap<u32, (String, bool)>,
 }
 
 impl TerminalSession {
@@ -126,6 +145,82 @@ impl TerminalSession {
             images: ImageStore::new(DEFAULT_IMAGE_BUDGET_BYTES),
             paste_cfg,
             dirty: true,
+            duration_threshold: Duration::from_secs(3),
+            command_started: None,
+            pending_note: None,
+            note_marker_open: false,
+            next_note_id: 1,
+            notes: HashMap::new(),
+        }
+    }
+
+    /// Minimum command run time that gets a "took Ns" note; zero disables.
+    pub fn set_command_duration_threshold(&mut self, threshold: Duration) {
+        self.duration_threshold = threshold;
+    }
+
+    /// Tracks OSC 133 marks to time commands, and anchors a duration note to
+    /// the prompt that follows a long-running one.
+    fn on_prompt_mark(&mut self, mark: PromptMark) {
+        match mark {
+            PromptMark::CommandExecuted => {
+                self.close_note_marker();
+                self.command_started = Some(Instant::now());
+            }
+            PromptMark::CommandFinished { exit_code } => {
+                let Some(started) = self.command_started.take() else {
+                    return;
+                };
+                let took = started.elapsed();
+                if self.duration_threshold.is_zero() || took < self.duration_threshold {
+                    return;
+                }
+                let failed = exit_code.is_some_and(|c| c != 0);
+                let mut text = format!("took {}", format_duration(took));
+                if let Some(code) = exit_code.filter(|&c| c != 0) {
+                    text.push_str(&format!(" \u{b7} exit {code}"));
+                }
+                let id = self.next_note_id;
+                self.next_note_id = self.next_note_id.wrapping_add(1).max(1);
+                if self.notes.len() >= MAX_ANNOTATIONS {
+                    if let Some(&oldest) = self.notes.keys().min() {
+                        self.notes.remove(&oldest);
+                    }
+                }
+                self.notes.insert(id, (text, failed));
+                self.pending_note = Some(id);
+            }
+            PromptMark::PromptStart => {
+                // Several integrations may each mark the same prompt (e.g.
+                // WezTerm's plus ours): only a new note replaces the marker.
+                if let Some(id) = self.pending_note.take() {
+                    self.close_note_marker();
+                    let open = format!("\x1b]8;id={MARK_ID_PREFIX}{id};{MARK_SCHEME}{id}\x07");
+                    self.processor.advance(&mut self.term, open.as_bytes());
+                    self.note_marker_open = true;
+                }
+            }
+            PromptMark::CommandInputStart => {}
+        }
+    }
+
+    /// Whether grid line `line` carries the note marker with this OSC 8 id.
+    fn line_has_mark(&self, line: Line, id: &str) -> bool {
+        if line < self.term.topmost_line() {
+            return false;
+        }
+        let row = &self.term.grid()[line];
+        (0..self.term.columns()).any(|c| {
+            row[Column(c)]
+                .hyperlink()
+                .is_some_and(|h| h.id() == id && h.uri().starts_with(MARK_SCHEME))
+        })
+    }
+
+    fn close_note_marker(&mut self) {
+        if self.note_marker_open {
+            self.processor.advance(&mut self.term, b"\x1b]8;;\x07");
+            self.note_marker_open = false;
         }
     }
 
@@ -163,6 +258,7 @@ impl TerminalSession {
                 VtEvent::PromptMark(mark) => {
                     let cursor_line = self.term.grid().cursor.point.line.0;
                     self.zones.on_mark(cursor_line, *mark);
+                    self.on_prompt_mark(*mark);
                 }
                 VtEvent::HyperlinkStart { id, uri } => {
                     self.hyperlinks.record(id.clone(), uri.clone());
@@ -191,7 +287,28 @@ impl TerminalSession {
         out_events
     }
 
-    fn advance_and_shift_zones(&mut self, bytes: &[u8]) {
+    fn advance_and_shift_zones(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Limit a duration-note marker to the first prompt line that prints
+        // something: close it at the first CR/LF reached with the cursor past
+        // column 0. Leading blank lines (e.g. a prompt's own newline) don't count.
+        while self.note_marker_open {
+            let Some(pos) = memchr::memchr2(b'\r', b'\n', bytes) else {
+                break;
+            };
+            self.advance_raw(&bytes[..pos]);
+            if self.term.grid().cursor.point.column.0 > 0 {
+                self.close_note_marker();
+            }
+            self.advance_raw(&bytes[pos..pos + 1]);
+            bytes = &bytes[pos + 1..];
+        }
+        self.advance_raw(bytes);
+    }
+
+    fn advance_raw(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -397,6 +514,9 @@ impl TerminalSession {
         // line's matches once instead of scanning all matches per cell.
         let mut cur_line = i32::MIN;
         let mut line_matches: (usize, usize) = (0, 0);
+        let mut annotations: Vec<RowAnnotation> = Vec::new();
+        let mut last_note_row = usize::MAX;
+        let mut shown_notes: Vec<u32> = Vec::new();
 
         for indexed in content.display_iter {
             let pt = indexed.point;
@@ -469,7 +589,33 @@ impl TerminalSession {
                 selected,
                 search_match: is_match,
                 search_current: is_current,
-                hyperlink_uri: cell.hyperlink().map(|h| h.uri().to_string()),
+                hyperlink_uri: match cell.hyperlink() {
+                    Some(h) if h.uri().starts_with(MARK_SCHEME) => {
+                        if row != last_note_row && !alt_screen {
+                            last_note_row = row;
+                            let id = h
+                                .id()
+                                .strip_prefix(MARK_ID_PREFIX)
+                                .and_then(|id| id.parse::<u32>().ok());
+                            // A multi-line prompt carries the marker on every
+                            // line; the note belongs on the first one only.
+                            let first_line = id.is_some_and(|id| {
+                                !shown_notes.contains(&id) && !self.line_has_mark(pt.line - 1, h.id())
+                            });
+                            if let (true, Some(id)) = (first_line, id) {
+                                if let Some((text, failed)) = self.notes.get(&id) {
+                                    annotations.push(RowAnnotation { row, text: text.clone(), failed: *failed });
+                                }
+                            }
+                            if let Some(id) = id {
+                                shown_notes.push(id);
+                            }
+                        }
+                        None
+                    }
+                    Some(h) => Some(h.uri().to_string()),
+                    None => None,
+                },
             });
         }
 
@@ -501,6 +647,7 @@ impl TerminalSession {
             alt_screen,
             edge_bg,
             images: self.images.visible_images(display_offset, rows),
+            annotations,
         }
     }
 
@@ -877,7 +1024,9 @@ impl TerminalSession {
         }
         let cell = &self.term.grid()[point];
         if let Some(h) = cell.hyperlink() {
-            return Some(h.uri().to_string());
+            if !h.uri().starts_with(MARK_SCHEME) {
+                return Some(h.uri().to_string());
+            }
         }
         // Fallback: detect plain HTTP(S) URL under cursor on the same row
         let row_ref = &self.term.grid()[point.line];
@@ -1016,6 +1165,22 @@ fn resolve_color(
                 }
             }
         }
+    }
+}
+
+/// "4.2s", "42s", "3m 07s", "1h 05m".
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 10.0 {
+        format!("{secs:.1}s")
+    } else if secs < 60.0 {
+        format!("{}s", secs as u64)
+    } else if secs < 3600.0 {
+        let s = secs as u64;
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        let m = secs as u64 / 60;
+        format!("{}h {:02}m", m / 60, m % 60)
     }
 }
 

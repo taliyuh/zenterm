@@ -732,25 +732,47 @@ impl FontEngine {
 
     pub fn shape_hint_label(&mut self, label: &str, row: usize, start_col: usize) -> Vec<DrawGlyph> {
         let mut out = Vec::with_capacity(label.len());
-        let weight = self.active_weight(true);
+        self.shape_label_into(label, row, start_col, true, &mut out);
+        out
+    }
+
+    /// Lays out a short UI label one glyph per cell (no ligatures), using only
+    /// cached lookups once its glyphs are in the atlas.
+    pub fn shape_label_into(
+        &mut self,
+        label: &str,
+        row: usize,
+        start_col: usize,
+        bold: bool,
+        out: &mut Vec<DrawGlyph>,
+    ) {
+        let weight = self.active_weight(bold);
+        let primary = if bold { self.bold_idx } else { self.regular_idx };
         for (i, ch) in label.chars().enumerate() {
-            let font_idx = self.pick_font_for_char(ch, self.bold_idx);
-            let shaped = self.shape_with_font(&ch.to_string(), font_idx);
-            if let Some(sg) = shaped.first() {
-                if let Some(entry) = self.ensure_glyph(font_idx, sg.glyph_id, weight, false) {
-                    if entry.width > 0 && entry.height > 0 {
-                        out.push(DrawGlyph {
-                            cell_idx: i,
-                            col: start_col + i,
-                            row,
-                            fg: [255, 255, 255],
-                            entry,
-                        });
-                    }
+            if ch == ' ' {
+                continue;
+            }
+            let font_idx = self.pick_font_for_char(ch, primary);
+            let Some(glyph_id) = self
+                .fonts
+                .get(font_idx)
+                .and_then(|f| f.as_swash())
+                .map(|f| f.charmap().map(ch))
+            else {
+                continue;
+            };
+            if let Some(entry) = self.ensure_glyph(font_idx, glyph_id, weight, false) {
+                if entry.width > 0 && entry.height > 0 {
+                    out.push(DrawGlyph {
+                        cell_idx: i,
+                        col: start_col + i,
+                        row,
+                        fg: [255, 255, 255],
+                        entry,
+                    });
                 }
             }
         }
-        out
     }
 
     pub fn sample_font_count(&self) -> usize {
