@@ -10,6 +10,10 @@ use std::sync::mpsc;
 use zenterm_pty::{attach_args, list_containers, ContainerEngine, ContainerInfo, ContainerListError};
 use zenterm_vt::{PasteFlag, PasteSafetyReport, QuickSelectMatch, SearchQuery, TerminalSession};
 
+thread_local! {
+    static SEARCH_DEBOUNCE: std::cell::Cell<Option<glib::SourceId>> = const { std::cell::Cell::new(None) };
+}
+
 // ============================================================================
 // Command Palette (Ctrl+Shift+P)
 // ============================================================================
@@ -932,7 +936,21 @@ impl SearchPill {
 
     fn wire_events(&self, prev_btn: gtk4::Button, next_btn: gtk4::Button, close_btn: gtk4::Button) {
         let sp = self.clone();
-        self.entry.connect_changed(move |_| sp.run_search(true));
+        self.entry.connect_changed(move |_| {
+            // Debounce search-as-you-type: scanning the whole scrollback on
+            // every keystroke is wasted work while the user is still typing.
+            SEARCH_DEBOUNCE.with(|d| {
+                if let Some(src) = d.take() {
+                    src.remove();
+                }
+            });
+            let sp2 = sp.clone();
+            let src = glib::timeout_add_local_once(std::time::Duration::from_millis(90), move || {
+                SEARCH_DEBOUNCE.with(|d| d.set(None));
+                sp2.run_search(true);
+            });
+            SEARCH_DEBOUNCE.with(|d| d.set(Some(src)));
+        });
 
         let sp = self.clone();
         self.entry.connect_activate(move |_| sp.step(1));

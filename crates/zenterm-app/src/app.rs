@@ -10,6 +10,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use zenterm_config::{default_config_path, ColorScheme, Config, ConfigManager, ConfigWatcher};
 
+thread_local! {
+    /// Applies pending config reloads; invoked on the main loop by the watcher.
+    static CONFIG_HANDLER: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
 const BASE_CSS: &str = include_str!("../resources/style.css");
 const DARK_CSS: &str = include_str!("../resources/style-dark.css");
 
@@ -230,6 +235,14 @@ pub fn run() -> glib::ExitCode {
             None => format!("Config error · {}", e.message),
         });
         let _ = tx_cfg.try_send(mapped);
+        // Wake the main loop only when the config actually changed (no polling).
+        glib::MainContext::default().invoke(|| {
+            CONFIG_HANDLER.with(|h| {
+                if let Some(handler) = h.borrow_mut().as_mut() {
+                    handler();
+                }
+            });
+        });
     })
     .ok();
 
@@ -237,7 +250,7 @@ pub fn run() -> glib::ExitCode {
     let windows_watch = Rc::clone(&windows);
     let dark_cell_watch = Rc::clone(&dark_provider_cell);
     let last_saved_watch = Rc::clone(&last_saved_toml);
-    glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+    let config_handler = move || {
         while let Ok(res) = rx_cfg.try_recv() {
             match res {
                 Ok(new_cfg) => {
@@ -263,8 +276,8 @@ pub fn run() -> glib::ExitCode {
                 }
             }
         }
-        glib::ControlFlow::Continue
-    });
+    };
+    CONFIG_HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(config_handler)));
 
     if !standalone {
         let windows_periodic = Rc::clone(&windows);

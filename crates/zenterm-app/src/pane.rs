@@ -796,8 +796,7 @@ impl ZenPane {
                 return;
             }
             let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
-            let snap = st.session.snapshot(&theme, None, None);
-            if snap.history_size == 0 && !has_ticks {
+            if st.session.history_size() == 0 && !has_ticks {
                 return;
             }
             let (top_line, bottom_line) = st.session.topmost_and_bottommost();
@@ -831,14 +830,17 @@ impl ZenPane {
                 }
             }
 
-            if snap.history_size == 0 {
+            let history = st.session.history_size();
+            let rows = st.session.rows();
+            let display_offset = st.session.display_offset();
+            if history == 0 {
                 return;
             }
-            let total = (snap.history_size + snap.rows) as f64;
-            let visible = snap.rows as f64;
+            let total = (history + rows) as f64;
+            let visible = rows as f64;
             let thumb_h = ((visible / total) * h as f64).max(32.0).min(h as f64 - 8.0);
             let max_y = (h as f64 - 8.0 - thumb_h).max(0.0);
-            let frac = 1.0 - (snap.display_offset as f64 / snap.history_size as f64);
+            let frac = 1.0 - (display_offset as f64 / history as f64);
             let thumb_y = 4.0 + frac * max_y;
 
             let thumb_w = if st.scrollbar_hovered || st.scrollbar_dragging {
@@ -895,8 +897,7 @@ impl ZenPane {
             let frac = 1.0 - (y / h);
             let mut st = state_rc.borrow_mut();
             st.scrollbar_dragging = true;
-            let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
-            let hist = st.session.snapshot(&theme, None, None).history_size;
+            let hist = st.session.history_size();
             let target = (frac * hist as f64).round() as usize;
             st.session.scroll_to_offset(target);
             if let Some(gl) = gl_weak.upgrade() {
@@ -1246,63 +1247,87 @@ impl ZenPane {
             drain_pane_by_id(pane_id);
         });
 
-        // Cursor blink timer (500ms, stops after 10s idle)
-        let state_rc = Rc::clone(&self.state);
-        let gl_weak2 = self.gl_area.downgrade();
-        glib::timeout_add_local(Duration::from_millis(500), move || {
-            let Some(gl) = gl_weak2.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let mut st = state_rc.borrow_mut();
-            if !st.config.terminal.cursor_blink || !st.is_focused || !st.window_focused {
-                return glib::ControlFlow::Continue;
-            }
-            if st.last_input_at.elapsed() > Duration::from_secs(10) {
-                if !st.cursor_blink_visible {
-                    st.cursor_blink_visible = true;
-                    gl.queue_render();
-                }
-                return glib::ControlFlow::Continue;
-            }
-            st.cursor_blink_visible = !st.cursor_blink_visible;
-            gl.queue_render();
-            glib::ControlFlow::Continue
-        });
+        // Cursor blink and /proc context inspection run from one shared
+        // ticker for all panes instead of two timers per pane.
+        ensure_pane_ticker();
+    }
+}
 
-        // 1 Hz /proc foreground process & git context inspector
-        let pane_clone2 = self.clone();
-        let gl_weak3 = self.gl_area.downgrade();
-        glib::timeout_add_local(Duration::from_secs(1), move || {
-            if gl_weak3.upgrade().is_none() {
-                return glib::ControlFlow::Break;
-            }
-            let new_meta = {
-                let mut st = pane_clone2.state.borrow_mut();
-                let fg_pid = st.pty.foreground_pid().unwrap_or(st.pty.child_pid() as i32);
-                let mut ctx = inspect_foreground_pid(fg_pid, &st.local_user);
-                if ctx.cwd.is_none() {
-                    ctx.cwd = st.cwd.clone();
-                }
-                if ctx.git_branch.is_none() {
-                    if let Some(cwd) = &st.cwd {
-                        ctx.git_branch = zenterm_pty::git_branch_for_path(cwd);
-                    }
-                }
-                if ctx != st.proc_ctx {
-                    if let Some(c) = ctx.cwd.clone() {
-                        st.cwd = Some(c);
-                    }
-                    st.proc_ctx = ctx;
-                    Some(build_tab_meta(&st))
-                } else {
-                    None
-                }
-            };
-            if let Some(meta) = new_meta {
-                pane_clone2.emit_meta(meta);
-            }
-            glib::ControlFlow::Continue
+thread_local! {
+    static PANE_TICKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One 500 ms timer for every pane: toggles the cursor blink of focused panes
+/// and refreshes process/git context (every 1 s for visible panes, every 5 s
+/// for panes in background tabs). Stops itself when no panes remain.
+fn ensure_pane_ticker() {
+    if PANE_TICKER.with(|t| t.replace(true)) {
+        return;
+    }
+    let mut tick: u64 = 0;
+    glib::timeout_add_local(Duration::from_millis(500), move || {
+        tick = tick.wrapping_add(1);
+        let entries: Vec<(Rc<RefCell<PaneState>>, gtk4::GLArea)> = ACTIVE_PANES.with(|m| {
+            m.borrow()
+                .values()
+                .filter_map(|e| Some((e.state.upgrade()?, e.gl_area.upgrade()?)))
+                .collect()
         });
+        if entries.is_empty() {
+            PANE_TICKER.with(|t| t.set(false));
+            return glib::ControlFlow::Break;
+        }
+        for (state_rc, gl) in entries {
+            tick_cursor_blink(&state_rc, &gl);
+            let mapped = gl.is_mapped();
+            if (mapped && tick % 2 == 0) || tick % 10 == 0 {
+                tick_process_context(&state_rc);
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+fn tick_cursor_blink(state_rc: &Rc<RefCell<PaneState>>, gl: &gtk4::GLArea) {
+    let mut st = state_rc.borrow_mut();
+    if !st.config.terminal.cursor_blink || !st.is_focused || !st.window_focused {
+        return;
+    }
+    if st.last_input_at.elapsed() > Duration::from_secs(10) {
+        if !st.cursor_blink_visible {
+            st.cursor_blink_visible = true;
+            gl.queue_render();
+        }
+        return;
+    }
+    st.cursor_blink_visible = !st.cursor_blink_visible;
+    gl.queue_render();
+}
+
+fn tick_process_context(state_rc: &Rc<RefCell<PaneState>>) {
+    let (meta, cb) = {
+        let mut st = state_rc.borrow_mut();
+        let fg_pid = st.pty.foreground_pid().unwrap_or(st.pty.child_pid() as i32);
+        let mut ctx = inspect_foreground_pid(fg_pid, &st.local_user);
+        if ctx.cwd.is_none() {
+            ctx.cwd = st.cwd.clone();
+        }
+        if ctx.git_branch.is_none() {
+            if let Some(cwd) = &st.cwd {
+                ctx.git_branch = zenterm_pty::git_branch_for_path(cwd);
+            }
+        }
+        if ctx == st.proc_ctx {
+            return;
+        }
+        if let Some(c) = ctx.cwd.clone() {
+            st.cwd = Some(c);
+        }
+        st.proc_ctx = ctx;
+        (build_tab_meta(&st), st.on_meta_changed.clone())
+    };
+    if let Some(cb) = cb {
+        cb(meta);
     }
 }
 
@@ -1313,6 +1338,10 @@ fn sync_fonts(st: &mut PaneState, scale: f64) {
         st.fonts = FontEngine::shared(st.config.font.clone(), scale, st.is_dark);
     }
 }
+
+/// Max PTY bytes parsed per main-loop dispatch, so a flood of output (e.g.
+/// `cat` of a huge file) cannot starve input handling and redraws.
+const DRAIN_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 fn drain_pane_by_id(pane_id: u64) {
     let entry = ACTIVE_PANES.with(|m| {
@@ -1337,13 +1366,20 @@ fn drain_pane_by_id(pane_id: u64) {
     let mut meta_dirty = false;
     let mut pty_replies = Vec::new();
     let mut osc52_clip: Option<String> = None;
+    let mut drained_bytes = 0usize;
+    let mut budget_exhausted = false;
 
     {
         let mut st = state_rc.borrow_mut();
         loop {
+            if drained_bytes >= DRAIN_BUDGET_BYTES {
+                budget_exhausted = true;
+                break;
+            }
             match st.pty.try_recv() {
                 Ok(PtyOutput::Data(bytes)) => {
                     got_data = true;
+                    drained_bytes += bytes.len();
                     let events = st.session.feed(&bytes);
                     for ev in events {
                         match ev {
@@ -1452,6 +1488,14 @@ fn drain_pane_by_id(pane_id: u64) {
         if let Some(gl) = gl_weak.upgrade() {
             gl.queue_render();
         }
+    }
+
+    if budget_exhausted {
+        // More output is waiting; continue after GTK has handled input/redraw.
+        glib::idle_add_local_full(glib::Priority::DEFAULT_IDLE, move || {
+            drain_pane_by_id(pane_id);
+            glib::ControlFlow::Break
+        });
     }
 
     if closed {

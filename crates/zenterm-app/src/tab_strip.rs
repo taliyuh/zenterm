@@ -223,6 +223,75 @@ pub struct ZenTabStrip {
     frozen_width: Rc<RefCell<Option<i32>>>,
     on_rename: Rc<RefCell<Option<Box<dyn Fn(adw::TabPage, Option<String>)>>>>,
     on_detach_to_new_window: Rc<RefCell<Option<Box<dyn Fn(adw::TabView, adw::TabPage)>>>>,
+    /// Spinner animation timer; only runs while a background tab is busy.
+    spinner_source: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+/// Whether any non-selected tab still has a command whose spinner should
+/// animate (started, and not yet "quiet"). With `draw`, also redraws those.
+fn spinner_needed(
+    tv: &adw::TabView,
+    pills: &Rc<RefCell<Vec<TabPillWidgets>>>,
+    states: &Rc<RefCell<HashMap<usize, TabVisualState>>>,
+    cfg: &Rc<RefCell<TabsConfig>>,
+    draw: bool,
+) -> bool {
+    let selected = tv.selected_page();
+    let quiet = Duration::from_secs(cfg.borrow().quiet_after_min * 60);
+    let delay = Duration::from_millis(cfg.borrow().spinner_delay_ms);
+    let states = states.borrow();
+    let mut needed = false;
+    for pill in pills.borrow().iter() {
+        if selected.as_ref() == Some(&pill.page) {
+            continue;
+        }
+        let key = pill.page.as_ptr() as usize;
+        let Some(started) = states.get(&key).and_then(|v| v.meta.command_started_at) else {
+            continue;
+        };
+        let el = started.elapsed();
+        if el < quiet {
+            needed = true;
+            if draw && el >= delay {
+                pill.status_glyph.queue_draw();
+            }
+        }
+    }
+    needed
+}
+
+/// Starts the 60 ms spinner timer if some background tab is running a
+/// command; the timer stops itself once none is, so an idle window has no
+/// periodic wakeups from the tab strip.
+fn ensure_spinner_tick(
+    tv: &adw::TabView,
+    scroller_weak: glib::WeakRef<gtk4::ScrolledWindow>,
+    pills: &Rc<RefCell<Vec<TabPillWidgets>>>,
+    states: &Rc<RefCell<HashMap<usize, TabVisualState>>>,
+    cfg: &Rc<RefCell<TabsConfig>>,
+    source: &Rc<RefCell<Option<glib::SourceId>>>,
+) {
+    if source.borrow().is_some() || !spinner_needed(tv, pills, states, cfg, false) {
+        return;
+    }
+    let pills_rc = Rc::clone(pills);
+    let states_rc = Rc::clone(states);
+    let tv_weak = tv.downgrade();
+    let cfg_rc = Rc::clone(cfg);
+    let source_rc = Rc::clone(source);
+    let src = glib::timeout_add_local(Duration::from_millis(60), move || {
+        let keep = match (scroller_weak.upgrade(), tv_weak.upgrade()) {
+            (Some(_), Some(tv)) => spinner_needed(&tv, &pills_rc, &states_rc, &cfg_rc, true),
+            _ => false,
+        };
+        if keep {
+            glib::ControlFlow::Continue
+        } else {
+            *source_rc.borrow_mut() = None;
+            glib::ControlFlow::Break
+        }
+    });
+    *source.borrow_mut() = Some(src);
 }
 
 impl ZenTabStrip {
@@ -251,6 +320,7 @@ impl ZenTabStrip {
             frozen_width: Rc::new(RefCell::new(None)),
             on_rename: Rc::new(RefCell::new(None)),
             on_detach_to_new_window: Rc::new(RefCell::new(None)),
+            spinner_source: Rc::new(RefCell::new(None)),
         };
 
         strip.wire_scroll_and_drop();
@@ -277,6 +347,7 @@ impl ZenTabStrip {
         let key = page.as_ptr() as usize;
         self.states.borrow_mut().insert(key, vis);
         self.refresh_all_pills();
+        self.ensure_spinner_tick();
     }
 
     pub fn set_backdrop(&self, is_backdrop: bool) {
@@ -375,41 +446,25 @@ impl ZenTabStrip {
     }
 
     fn wire_spinner_tick(&self) {
-        let strip_weak = self.scroller.downgrade();
-        let pills_rc = Rc::clone(&self.pills);
-        let states_rc = Rc::clone(&self.states);
-        let tv_weak = self.tab_view.downgrade();
-        let cfg_rc = Rc::clone(&self.tabs_cfg);
-        glib::timeout_add_local(Duration::from_millis(60), move || {
-            if strip_weak.upgrade().is_none() {
-                return glib::ControlFlow::Break;
-            }
-            let Some(tv) = tv_weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let selected = tv.selected_page();
-            let cfg = cfg_rc.borrow();
-            let quiet_s = cfg.quiet_after_min * 60;
-            let delay_ms = cfg.spinner_delay_ms;
-            let states = states_rc.borrow();
-            for pill in pills_rc.borrow().iter() {
-                if selected.as_ref() == Some(&pill.page) {
-                    continue;
-                }
-                let key = pill.page.as_ptr() as usize;
-                if let Some(vis) = states.get(&key) {
-                    if let Some(started) = vis.meta.command_started_at {
-                        let el = started.elapsed();
-                        if el >= Duration::from_millis(delay_ms)
-                            && el < Duration::from_secs(quiet_s)
-                        {
-                            pill.status_glyph.queue_draw();
-                        }
-                    }
-                }
-            }
-            glib::ControlFlow::Continue
+        let scroller_weak = self.scroller.downgrade();
+        let pills = Rc::clone(&self.pills);
+        let states = Rc::clone(&self.states);
+        let cfg = Rc::clone(&self.tabs_cfg);
+        let source = Rc::clone(&self.spinner_source);
+        self.tab_view.connect_selected_page_notify(move |tv| {
+            ensure_spinner_tick(tv, scroller_weak.clone(), &pills, &states, &cfg, &source);
         });
+    }
+
+    fn ensure_spinner_tick(&self) {
+        ensure_spinner_tick(
+            &self.tab_view,
+            self.scroller.downgrade(),
+            &self.pills,
+            &self.states,
+            &self.tabs_cfg,
+            &self.spinner_source,
+        );
     }
 
     fn wire_scroll_and_drop(&self) {
