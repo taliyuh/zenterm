@@ -1,0 +1,142 @@
+:root {
+  --zen-shell: #161618;
+  --zen-canvas: #1E1E1E;
+  --zen-elevated: #2A2A2D;
+  --zen-elevated-inset: #1E1E20;
+  --zen-text-1: rgba(255, 255, 255, 0.92);
+  --zen-text-2: rgba(255, 255, 255, 0.62);
+  --zen-text-3: rgba(255, 255, 255, 0.42);
+  --zen-hairline: rgba(255, 255, 255, 0.07);
+  --zen-border-strong: rgba(255, 255, 255, 0.14);
+  --zen-tab-hover: rgba(255, 255, 255, 0.045);
+  --zen-tab-pressed: rgba(255, 255, 255, 0.07);
+  --zen-tab-active: rgba(255, 255, 255, 0.075);
+  --zen-tab-close-hover: rgba(255, 255, 255, 0.10);
+  --zen-accent: #0A84FF;
+  --zen-accent-text: #4DA3FF;
+  --zen-accent-subtle: rgba(10, 132, 255, 0.18);
+
+  --window-bg-color: var(--zen-shell);
+  --view-bg-color: var(--zen-canvas);
+  --popover-bg-color: var(--zen-elevated);
+  --dialog-bg-color: var(--zen-elevated);
+  --card-bg-color: var(--zen-elevated);
+  --accent-bg-color: var(--zen-accent);
+  --accent-color: var(--zen-accent-text);
+}
+
+window.zen.zen-ctx-container { background-color: #1F1B17; }
+window.zen.zen-ctx-ssh { background-color: #1D1821; }
+window.zen.zen-ctx-root { background-color: #21171B; }
+
+.zen-pane-card {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.50),
+              0 1px 2px rgba(0, 0, 0, 0.30);
+}
+
+.zen-pane-frame {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.045);
+}
+
+.zen-pane-frame.focused {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+.zen-pane-frame.bell {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22),
+              inset 0 0 18px rgba(255, 255, 255, 0.06);
+}
+
+.zen-tab.selected {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05),
+              0 0 0 1px rgba(0, 0, 0, 0.35),
+              0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.zen-tab-chip.container {
+  color: #FFB340;
+  background-color: rgba(255, 159, 10, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.28);
+}
+
+.zen-tab-chip.ssh {
+  color: #DA8FFF;
+  background-color: rgba(191, 90, 242, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(191, 90, 242, 0.28);
+}
+
+.zen-tab-chip.root {
+  color: #FF6482;
+  background-color: rgba(255, 55, 95, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(255, 55, 95, 0.30);
+}
+
+.zen-tab-rename {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.zen-status-pill {
+  color: #FF6961;
+  background-color: rgba(255, 69, 58, 0.16);
+}
+
+.zen-hud-pill {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.07),
+              0 6px 16px rgba(0, 0, 0, 0.35),
+              0 2px 4px rgba(0, 0, 0, 0.25);
+}
+
+popover.zen-hover-card > contents {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.07),
+              0 6px 16px rgba(0, 0, 0, 0.35),
+              0 2px 4px rgba(0, 0, 0, 0.25);
+}
+
+.zen-hover-err {
+  color: #FF6961;
+}
+
+.zen-scrim {
+  background-color: rgba(0, 0, 0, 0.32);
+}
+
+.zen-sheet {
+  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.025), transparent 40%);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.60),
+              inset 0 1px 0 rgba(255, 255, 255, 0.08),
+              0 20px 48px rgba(0, 0, 0, 0.50),
+              0 6px 14px rgba(0, 0, 0, 0.30);
+}
+
+.zen-palette-row.hovered {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.zen-palette-row.selected {
+  background-color: rgba(255, 255, 255, 0.09);
+}
+
+.zen-keycap {
+  background-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+.zen-search-pill,
+.zen-url-pill {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55),
+              inset 0 1px 0 rgba(255, 255, 255, 0.07),
+              0 6px 16px rgba(0, 0, 0, 0.35),
+              0 2px 4px rgba(0, 0, 0, 0.25);
+}
+
+.zen-chip-error {
+  color: #FF6961;
+  background-color: rgba(255, 69, 58, 0.16);
+}
+
+.zen-chip-warn {
+  color: #FFD426;
+  background-color: rgba(255, 214, 10, 0.14);
+}

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=zenterm
+GenericName=Terminal
+Comment=Lightweight, secure, Zen-inspired terminal emulator
+Exec=zenterm
+Icon=dev.zenterm.Terminal
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;
+StartupNotify=true
+StartupWMClass=dev.zenterm.Terminal
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Exec=zenterm

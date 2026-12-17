@@ -1,0 +1,29 @@
+[package]
+name = "zenterm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zenterm"
+path = "src/main.rs"
+
+[dependencies]
+zenterm-config = { path = "../zenterm-config" }
+zenterm-vt = { path = "../zenterm-vt" }
+zenterm-pty = { path = "../zenterm-pty" }
+zenterm-render = { path = "../zenterm-render" }
+gtk4.workspace = true
+libadwaita.workspace = true
+glow.workspace = true
+libloading.workspace = true
+nucleo-matcher.workspace = true
+toml_edit.workspace = true
+toml.workspace = true
+serde.workspace = true
+dirs.workspace = true
+url.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

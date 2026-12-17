@@ -1,0 +1,14 @@
+[package]
+name = "zenterm-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zenterm-vt = { path = "../zenterm-vt" }
+zenterm-config = { path = "../zenterm-config" }
+glow.workspace = true
+fontdb.workspace = true
+rustybuzz.workspace = true
+swash.workspace = true
+tracing.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "zenterm-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zenterm-config = { path = "../zenterm-config" }
+alacritty_terminal.workspace = true
+vte.workspace = true
+regex.workspace = true
+url.workspace = true
+base64.workspace = true
+flate2.workspace = true
+png.workspace = true
+tracing.workspace = true

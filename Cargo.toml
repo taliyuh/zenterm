@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zenterm-config",
+    "crates/zenterm-vt",
+    "crates/zenterm-pty",
+    "crates/zenterm-render",
+    "crates/zenterm-app",
+]
+default-members = [
+    "crates/zenterm-config",
+    "crates/zenterm-vt",
+    "crates/zenterm-pty",
+    "crates/zenterm-render",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["bartek"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+toml_edit = "0.25"
+notify = "7.0"
+tracing = "0.1"
+thiserror = "2.0"
+dirs = "6.0"
+alacritty_terminal = "0.26"
+vte = "0.15"
+regex = "1.11"
+url = "2.5"
+base64 = "0.22"
+flate2 = "1.0"
+png = "0.17"
+rustix = { version = "1.1", features = ["pty", "termios", "process", "fs", "stdio"] }
+glow = "0.18"
+fontdb = "0.24"
+rustybuzz = "0.20"
+swash = "0.2"
+gtk4 = { version = "0.10", features = ["v4_20"] }
+libadwaita = { version = "0.8", features = ["v1_8", "gtk_v4_20"] }
+libloading = "0.8"
+nucleo-matcher = "0.3"
+tempfile = "3.15"

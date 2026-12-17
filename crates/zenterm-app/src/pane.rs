@@ -1,0 +1,1564 @@
+use crate::gl_loader::create_glow_context;
+use glow::HasContext;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct WeakPaneEntry {
+    state: Weak<RefCell<PaneState>>,
+    gl_area: glib::WeakRef<gtk4::GLArea>,
+    frame: glib::WeakRef<gtk4::Box>,
+}
+
+thread_local! {
+    static ACTIVE_PANES: RefCell<HashMap<u64, WeakPaneEntry>> = RefCell::new(HashMap::new());
+}
+use zenterm_config::{Config, ThemePalette};
+use zenterm_pty::{
+    apply_shell_integration, inspect_foreground_pid, process_icon, ContextKind, ProcessContext,
+    PtyHandle, PtyOutput, PtySpawnConfig,
+};
+use zenterm_render::{FontEngine, PaneRenderState, TerminalRenderer};
+use zenterm_vt::{
+    Modifiers, PasteSafetyReport, ProgressState, QuickSelectMatch, SearchMatch, SearchQuery,
+    TermKey, TerminalSession, VtEvent,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabMeta {
+    pub title: String,
+    pub custom_title: Option<String>,
+    pub icon: String,
+    pub branch: Option<String>,
+    pub chip_label: Option<String>,
+    pub context_kind: ContextKind,
+    pub full_cwd: Option<String>,
+    pub pid: u32,
+    pub foreground_name: Option<String>,
+    pub is_busy: bool,
+    pub command_started_at: Option<Instant>,
+    pub last_command_duration: Option<Duration>,
+    pub last_exit_code: Option<i32>,
+    pub progress: Option<ProgressState>,
+    pub has_bell: bool,
+}
+
+impl Default for TabMeta {
+    fn default() -> Self {
+        Self {
+            title: "bash".to_string(),
+            custom_title: None,
+            icon: "\u{f489}".to_string(),
+            branch: None,
+            chip_label: None,
+            context_kind: ContextKind::Local,
+            full_cwd: None,
+            pid: 0,
+            foreground_name: None,
+            is_busy: false,
+            command_started_at: None,
+            last_command_duration: None,
+            last_exit_code: None,
+            progress: None,
+            has_bell: false,
+        }
+    }
+}
+
+struct PaneState {
+    session: TerminalSession,
+    pty: PtyHandle,
+    fonts: FontEngine,
+    renderer: Option<TerminalRenderer>,
+    gl: Option<glow::Context>,
+    fb_size: (i32, i32),
+    render_count: u64,
+    config: Config,
+    is_dark: bool,
+    is_focused: bool,
+    window_focused: bool,
+    cursor_blink_visible: bool,
+    last_input_at: Instant,
+    bell_cooldown_until: Option<Instant>,
+    bell_source: Option<glib::SourceId>,
+    scrollbar_visible: bool,
+    scrollbar_hovered: bool,
+    scrollbar_dragging: bool,
+    scrollbar_hide_source: Option<glib::SourceId>,
+    hovered_link: Option<String>,
+    ctrl_held: bool,
+    custom_title: Option<String>,
+    app_title: Option<String>,
+    cwd: Option<PathBuf>,
+    program_override: Option<(PathBuf, Vec<String>)>,
+    proc_ctx: ProcessContext,
+    command_started_at: Option<Instant>,
+    last_command_duration: Option<Duration>,
+    last_exit_code: Option<i32>,
+    progress: Option<ProgressState>,
+    has_unseen_bell: bool,
+    local_user: String,
+    search_matches: Vec<SearchMatch>,
+    current_search_idx: Option<usize>,
+    quick_select: Option<(Vec<QuickSelectMatch>, String)>,
+    on_meta_changed: Option<Rc<dyn Fn(TabMeta)>>,
+    on_hud: Option<Rc<dyn Fn(String)>>,
+    on_close_requested: Option<Rc<dyn Fn()>>,
+    on_focus_requested: Option<Rc<dyn Fn()>>,
+    on_hover_link: Option<Rc<dyn Fn(Option<(String, bool)>, f64)>>,
+    on_paste_guard: Option<Rc<dyn Fn(String, PasteSafetyReport, String)>>,
+}
+
+#[derive(Clone)]
+pub struct ZenPane {
+    pub root: gtk4::Overlay,
+    #[allow(dead_code)]
+    pub card: gtk4::Box,
+    pub gl_area: gtk4::GLArea,
+    pub frame: gtk4::Box,
+    pub scrollbar: gtk4::DrawingArea,
+    state: Rc<RefCell<PaneState>>,
+}
+
+impl ZenPane {
+    pub fn new(
+        config: Config,
+        is_dark: bool,
+        cwd: Option<PathBuf>,
+        program_override: Option<(PathBuf, Vec<String>)>,
+    ) -> std::io::Result<Self> {
+        let cols = config.terminal.initial_cols;
+        let rows = config.terminal.initial_rows;
+
+        let saved_program_override = program_override.clone();
+        let mut spawn_cfg = if let Some((prog, args)) = program_override {
+            PtySpawnConfig {
+                program: prog,
+                args,
+                cwd: cwd.clone(),
+                cols,
+                rows,
+                env: Default::default(),
+            }
+        } else {
+            PtySpawnConfig::shell_default(cols, rows, cwd.clone())
+        };
+
+        if config.terminal.auto_shell_integration {
+            apply_shell_integration(&mut spawn_cfg);
+        }
+
+        let root = gtk4::Overlay::new();
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        card.add_css_class("zen-pane-card");
+        card.set_overflow(gtk4::Overflow::Hidden);
+        card.set_hexpand(true);
+        card.set_vexpand(true);
+
+        let gl_area = gtk4::GLArea::new();
+        gl_area.set_hexpand(true);
+        gl_area.set_vexpand(true);
+        gl_area.set_focusable(true);
+        gl_area.set_can_focus(true);
+        gl_area.set_focus_on_click(true);
+        gl_area.set_auto_render(false);
+        gl_area.set_has_depth_buffer(false);
+        gl_area.set_has_stencil_buffer(false);
+        card.append(&gl_area);
+
+        root.set_child(Some(&card));
+
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        frame.add_css_class("zen-pane-frame");
+        frame.add_css_class("focused");
+        frame.set_can_target(false);
+        frame.set_hexpand(true);
+        frame.set_vexpand(true);
+        root.add_overlay(&frame);
+
+        let scrollbar = gtk4::DrawingArea::new();
+        scrollbar.set_halign(gtk4::Align::End);
+        scrollbar.set_valign(gtk4::Align::Fill);
+        scrollbar.set_content_width(14);
+        scrollbar.set_hexpand(false);
+        scrollbar.set_vexpand(true);
+        root.add_overlay(&scrollbar);
+
+        let session = TerminalSession::new(
+            cols,
+            rows,
+            config.terminal.scrollback_lines,
+            config.security.clone(),
+            config.paste.clone(),
+        );
+        let fonts = FontEngine::new(config.font.clone(), 1.0, is_dark);
+
+        let pane_id = NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed);
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_flag_cb = Arc::clone(&wake_pending);
+
+        let pty = PtyHandle::spawn(spawn_cfg, move || {
+            if !wake_flag_cb.swap(true, Ordering::AcqRel) {
+                let flag_inner = Arc::clone(&wake_flag_cb);
+                glib::MainContext::default().invoke(move || {
+                    flag_inner.store(false, Ordering::Release);
+                    drain_pane_by_id(pane_id);
+                });
+            }
+        })?;
+
+        let local_user = std::env::var("USER").unwrap_or_default();
+        let initial_ctx = ProcessContext {
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+
+        let state = Rc::new(RefCell::new(PaneState {
+            session,
+            pty,
+            fonts,
+            renderer: None,
+            gl: None,
+            fb_size: (0, 0),
+            render_count: 0,
+            config,
+            is_dark,
+            is_focused: true,
+            window_focused: true,
+            cursor_blink_visible: true,
+            last_input_at: Instant::now(),
+            bell_cooldown_until: None,
+            bell_source: None,
+            scrollbar_visible: false,
+            scrollbar_hovered: false,
+            scrollbar_dragging: false,
+            scrollbar_hide_source: None,
+            hovered_link: None,
+            ctrl_held: false,
+            custom_title: None,
+            app_title: None,
+            cwd,
+            program_override: saved_program_override,
+            proc_ctx: initial_ctx,
+            command_started_at: None,
+            last_command_duration: None,
+            last_exit_code: None,
+            progress: None,
+            has_unseen_bell: false,
+            local_user,
+            search_matches: Vec::new(),
+            current_search_idx: None,
+            quick_select: None,
+            on_meta_changed: None,
+            on_hud: None,
+            on_close_requested: None,
+            on_focus_requested: None,
+            on_hover_link: None,
+            on_paste_guard: None,
+        }));
+
+        let pane = Self {
+            root,
+            card,
+            gl_area,
+            frame,
+            scrollbar,
+            state,
+        };
+
+        ACTIVE_PANES.with(|m| {
+            m.borrow_mut().insert(
+                pane_id,
+                WeakPaneEntry {
+                    state: Rc::downgrade(&pane.state),
+                    gl_area: pane.gl_area.downgrade(),
+                    frame: pane.frame.downgrade(),
+                },
+            );
+        });
+
+        pane.setup_gl();
+        pane.setup_scrollbar();
+        pane.setup_input();
+        pane.setup_timers(pane_id);
+
+        Ok(pane)
+    }
+
+    pub fn set_callbacks<M, H, C, F, L, P>(
+        &self,
+        on_meta_changed: M,
+        on_hud: H,
+        on_close_requested: C,
+        on_focus_requested: F,
+        on_hover_link: L,
+        on_paste_guard: P,
+    ) where
+        M: Fn(TabMeta) + 'static,
+        H: Fn(String) + 'static,
+        C: Fn() + 'static,
+        F: Fn() + 'static,
+        L: Fn(Option<(String, bool)>, f64) + 'static,
+        P: Fn(String, PasteSafetyReport, String) + 'static,
+    {
+        let (meta, cb) = {
+            let mut st = self.state.borrow_mut();
+            let meta_cb: Rc<dyn Fn(TabMeta)> = Rc::new(on_meta_changed);
+            st.on_meta_changed = Some(Rc::clone(&meta_cb));
+            st.on_hud = Some(Rc::new(on_hud));
+            st.on_close_requested = Some(Rc::new(on_close_requested));
+            st.on_focus_requested = Some(Rc::new(on_focus_requested));
+            st.on_hover_link = Some(Rc::new(on_hover_link));
+            st.on_paste_guard = Some(Rc::new(on_paste_guard));
+            (build_tab_meta(&st), meta_cb)
+        };
+        cb(meta);
+    }
+
+    pub fn set_pane_focused(&self, focused: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.is_focused = focused;
+            let active = focused && st.window_focused;
+            st.session.set_focused(active);
+            if focused {
+                st.has_unseen_bell = false;
+                st.last_input_at = Instant::now();
+                st.cursor_blink_visible = true;
+            }
+        }
+        if focused {
+            self.frame.add_css_class("focused");
+        } else {
+            self.frame.remove_css_class("focused");
+        }
+        self.gl_area.queue_render();
+    }
+
+    pub fn scroll_to_prompt(&self, direction: i32) -> bool {
+        let moved = self.state.borrow_mut().session.scroll_to_prompt(direction);
+        if moved {
+            self.wake_scrollbar();
+            self.gl_area.queue_render();
+            self.scrollbar.queue_draw();
+        }
+        moved
+    }
+
+    pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, String> {
+        self.state
+            .borrow()
+            .session
+            .search(query)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_search_highlights(&self, matches: Vec<SearchMatch>, current: Option<usize>) {
+        let mut jump_offset = None;
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(idx) = current {
+                if let Some(m) = matches.get(idx) {
+                    let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
+                    let snap = st.session.snapshot(&theme, None, None);
+                    // Ensure match sits at least 2 rows below top (clear of search pill!)
+                    let target_row = 3i32;
+                    let desired = (target_row - m.line).clamp(0, snap.history_size as i32) as usize;
+                    jump_offset = Some(desired);
+                }
+            }
+            st.search_matches = matches;
+            st.current_search_idx = current;
+            if let Some(off) = jump_offset {
+                st.session.scroll_to_offset(off);
+            }
+        }
+        self.gl_area.queue_render();
+        self.scrollbar.queue_draw();
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.state.borrow().session.selected_text()
+    }
+
+    pub fn find_quick_select_matches(&self) -> Vec<QuickSelectMatch> {
+        self.state.borrow().session.find_quick_select_matches()
+    }
+
+    pub fn set_quick_select(&self, state: Option<(Vec<QuickSelectMatch>, String)>) {
+        self.state.borrow_mut().quick_select = state;
+        self.gl_area.queue_render();
+    }
+
+    pub fn write_paste_text(&self, text: &str) {
+        {
+            let mut st = self.state.borrow_mut();
+            let payload = st.session.format_paste_for_pty(text);
+            let _ = st.pty.write_all(&payload);
+            st.session.scroll_to_bottom();
+            st.last_input_at = Instant::now();
+            st.cursor_blink_visible = true;
+        }
+        self.gl_area.queue_render();
+    }
+
+    pub fn send_text_as_keystrokes(&self, text: &str) {
+        let mut st = self.state.borrow_mut();
+        for ch in text.chars() {
+            let key = match ch {
+                '\r' | '\n' => TermKey::Enter,
+                '\t' => TermKey::Tab,
+                c => TermKey::Char(c),
+            };
+            if let Some(bytes) = st.session.encode_key(key, Modifiers::default()) {
+                let _ = st.pty.write_all(&bytes);
+            }
+        }
+        st.session.scroll_to_bottom();
+        st.last_input_at = Instant::now();
+        st.cursor_blink_visible = true;
+        self.gl_area.queue_render();
+    }
+
+    pub fn debug_stats(&self) -> (bool, bool, (i32, i32), u64, String) {
+        let st = self.state.borrow();
+        (
+            self.gl_area.has_focus(),
+            st.renderer.is_some(),
+            st.fb_size,
+            st.render_count,
+            st.session.copy_all_scrollback(),
+        )
+    }
+
+    pub fn context_target_name(&self) -> String {
+        let st = self.state.borrow();
+        if let Some(c) = &st.proc_ctx.container {
+            return format!("container {c}");
+        }
+        if let Some(ssh) = &st.proc_ctx.ssh_target {
+            return ssh.clone();
+        }
+        if st.proc_ctx.is_root {
+            return "root shell".to_string();
+        }
+        st.cwd
+            .as_deref()
+            .map(format_cwd_basename)
+            .unwrap_or_else(|| "terminal".to_string())
+    }
+
+    pub fn current_meta(&self) -> TabMeta {
+        let st = self.state.borrow();
+        build_tab_meta(&st)
+    }
+
+    pub fn cwd(&self) -> Option<PathBuf> {
+        let st = self.state.borrow();
+        st.cwd.clone().or_else(|| {
+            std::fs::read_link(format!("/proc/{}/cwd", st.pty.child_pid())).ok()
+        })
+    }
+
+    pub fn custom_title(&self) -> Option<String> {
+        self.state.borrow().custom_title.clone()
+    }
+
+    pub fn program_override(&self) -> Option<(PathBuf, Vec<String>)> {
+        self.state.borrow().program_override.clone()
+    }
+
+    pub fn set_custom_title(&self, title: Option<String>) {
+        let meta = {
+            let mut st = self.state.borrow_mut();
+            st.custom_title = title.and_then(|t| {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            });
+            build_tab_meta(&st)
+        };
+        self.emit_meta(meta);
+    }
+
+    pub fn apply_config_and_theme(&self, config: Config, is_dark: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.config = config.clone();
+            st.is_dark = is_dark;
+            st.session
+                .update_configs(config.security.clone(), config.paste.clone());
+            let scale = self.gl_area.scale_factor() as f64;
+            st.fonts.update(config.font.clone(), scale, is_dark);
+        }
+        self.gl_area.queue_render();
+        self.scrollbar.queue_draw();
+    }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.window_focused = focused;
+            let active = focused && st.is_focused;
+            st.session.set_focused(active);
+            if focused {
+                st.has_unseen_bell = false;
+                st.last_input_at = Instant::now();
+                st.cursor_blink_visible = true;
+            }
+        }
+        self.gl_area.queue_render();
+    }
+
+    pub fn grab_terminal_focus(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.has_unseen_bell = false;
+            st.last_exit_code = None;
+            st.last_input_at = Instant::now();
+            st.cursor_blink_visible = true;
+        }
+        self.gl_area.grab_focus();
+        self.gl_area.queue_render();
+    }
+
+    pub fn copy_selection(&self) {
+        let text = self.state.borrow().session.selected_text();
+        if let Some(text) = text {
+            if !text.is_empty() {
+                if let Some(display) = gtk4::gdk::Display::default() {
+                    display.clipboard().set_text(&text);
+                }
+                self.notify_hud("Copied selection".to_string());
+            }
+        }
+    }
+
+    pub fn copy_all_scrollback(&self) {
+        let text = self.state.borrow().session.copy_all_scrollback();
+        if let Some(display) = gtk4::gdk::Display::default() {
+            display.clipboard().set_text(&text);
+        }
+        self.notify_hud("Copied scrollback".to_string());
+    }
+
+    pub fn paste_clipboard(&self) {
+        let Some(display) = gtk4::gdk::Display::default() else {
+            return;
+        };
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        let pane_clone = self.clone();
+        display
+            .clipboard()
+            .read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
+                let Ok(Some(text)) = res else { return };
+                let report = state_rc.borrow().session.inspect_paste(&text);
+                if report.requires_confirmation {
+                    let target = pane_clone.context_target_name();
+                    let cb = state_rc.borrow().on_paste_guard.clone();
+                    if let Some(cb) = cb {
+                        cb(text.to_string(), report, target);
+                        return;
+                    }
+                }
+                {
+                    let mut st = state_rc.borrow_mut();
+                    let payload = st.session.format_paste_for_pty(&text);
+                    let _ = st.pty.write_all(&payload);
+                    st.session.scroll_to_bottom();
+                    st.last_input_at = Instant::now();
+                    st.cursor_blink_visible = true;
+                }
+                if let Some(gl) = gl_weak.upgrade() {
+                    gl.queue_render();
+                }
+            });
+    }
+
+    pub fn select_all(&self) {
+        self.state.borrow_mut().session.select_all();
+        self.gl_area.queue_render();
+    }
+
+    pub fn clear_scrollback(&self) {
+        self.state.borrow_mut().session.clear_scrollback();
+        self.gl_area.queue_render();
+        self.scrollbar.queue_draw();
+    }
+
+    pub fn adjust_font_size(&self, delta: f32) {
+        let new_size = {
+            let mut st = self.state.borrow_mut();
+            st.config.font.size = (st.config.font.size + delta).clamp(8.0, 32.0);
+            let scale = self.gl_area.scale_factor() as f64;
+            let fcfg = st.config.font.clone();
+            let dark = st.is_dark;
+            st.fonts.update(fcfg, scale, dark);
+            st.config.font.size
+        };
+        self.gl_area.queue_render();
+        self.notify_hud(format!("Font size: {:.0} pt", new_size));
+    }
+
+    pub fn reset_font_size(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.config.font.size = 14.0;
+            let scale = self.gl_area.scale_factor() as f64;
+            let fcfg = st.config.font.clone();
+            let dark = st.is_dark;
+            st.fonts.update(fcfg, scale, dark);
+        }
+        self.gl_area.queue_render();
+        self.notify_hud("Font size: 14 pt".to_string());
+    }
+
+    fn emit_meta(&self, meta: TabMeta) {
+        let cb = self.state.borrow().on_meta_changed.clone();
+        if let Some(cb) = cb {
+            cb(meta);
+        }
+    }
+
+    fn notify_hud(&self, msg: String) {
+        let cb = self.state.borrow().on_hud.clone();
+        if let Some(cb) = cb {
+            cb(msg);
+        }
+    }
+
+    fn setup_gl(&self) {
+        let state_rc = Rc::clone(&self.state);
+        self.gl_area.connect_realize(move |area| {
+            area.make_current();
+            if let Some(err) = area.error() {
+                eprintln!("[zenterm] GLArea realize error: {err}");
+                return;
+            }
+            let gl = unsafe { create_glow_context() };
+            let renderer = match unsafe { TerminalRenderer::new(&gl) } {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!("[zenterm] GL renderer init failed: {e}");
+                    None
+                }
+            };
+            let mut st = state_rc.borrow_mut();
+            st.gl = Some(gl);
+            st.renderer = renderer;
+            drop(st);
+            area.queue_render();
+        });
+
+        let state_rc = Rc::clone(&self.state);
+        self.gl_area.connect_resize(move |area, w, h| {
+            state_rc.borrow_mut().fb_size = (w, h);
+            area.queue_render();
+        });
+
+        let pane_for_map = self.clone();
+        self.gl_area.connect_map(move |_| {
+            let p = pane_for_map.clone();
+            glib::idle_add_local_once(move || {
+                p.grab_terminal_focus();
+            });
+        });
+
+        let state_rc = Rc::clone(&self.state);
+        self.gl_area.connect_unrealize(move |area| {
+            area.make_current();
+            let mut st = state_rc.borrow_mut();
+            if let (Some(renderer), Some(gl)) = (st.renderer.take(), st.gl.take()) {
+                unsafe { renderer.destroy(&gl) };
+            }
+        });
+
+        let state_rc = Rc::clone(&self.state);
+        let scrollbar_weak = self.scrollbar.downgrade();
+        self.gl_area.connect_render(move |area, _ctx| {
+            let mut st = state_rc.borrow_mut();
+            let scale = area.scale_factor().max(1) as f64;
+
+            let (fb_w, fb_h) = if st.fb_size.0 > 0 && st.fb_size.1 > 0 {
+                st.fb_size
+            } else {
+                let mut vp = [0i32; 4];
+                if let Some(gl) = &st.gl {
+                    unsafe {
+                        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
+                    }
+                }
+                if vp[2] > 0 && vp[3] > 0 {
+                    (vp[2], vp[3])
+                } else {
+                    (
+                        (area.width() as f64 * scale).round() as i32,
+                        (area.height() as f64 * scale).round() as i32,
+                    )
+                }
+            };
+
+            let font_cfg = st.config.font.clone();
+            let is_dark = st.is_dark;
+            st.fonts.update(font_cfg, scale, is_dark);
+
+            let metrics = st.fonts.metrics();
+            let pad_x = (st.config.terminal.padding_x as f64 * scale).round() as i32 * 2;
+            let pad_y = (st.config.terminal.padding_y as f64 * scale).round() as i32 * 2;
+            let new_cols = ((fb_w - pad_x).max(metrics.cell_width as i32 * 2)
+                / metrics.cell_width as i32)
+                .max(2) as u16;
+            let new_rows = ((fb_h - pad_y).max(metrics.cell_height as i32 * 2)
+                / metrics.cell_height as i32)
+                .max(2) as u16;
+
+            if new_cols as usize != st.session.cols() || new_rows as usize != st.session.rows() {
+                st.session.resize(new_cols, new_rows);
+                let _ = st.pty.resize(new_cols, new_rows);
+            }
+
+            let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
+            let snapshot = st.session.snapshot(
+                &theme,
+                (!st.search_matches.is_empty()).then_some(st.search_matches.as_slice()),
+                st.current_search_idx,
+            );
+            st.session.clear_dirty();
+
+            let hovered = st.hovered_link.clone();
+            let qs_owned = st.quick_select.clone();
+            let render_state = PaneRenderState {
+                is_focused: st.is_focused,
+                window_focused: st.window_focused,
+                cursor_blink_visible: st.cursor_blink_visible,
+                cursor_style_override: st.config.terminal.cursor_style,
+                inactive_dim: st.config.panes.inactive_dim,
+                padding_x: st.config.terminal.padding_x,
+                padding_y: st.config.terminal.padding_y,
+                hovered_link: hovered.as_deref(),
+                ctrl_held: st.ctrl_held,
+                quick_select: qs_owned
+                    .as_ref()
+                    .map(|(m, p)| (m.as_slice(), p.as_str())),
+            };
+
+            let PaneState {
+                ref gl,
+                ref mut renderer,
+                ref mut fonts,
+                ..
+            } = *st;
+            if let (Some(gl), Some(renderer)) = (gl.as_ref(), renderer.as_mut()) {
+                unsafe {
+                    renderer.render(
+                        gl,
+                        fonts,
+                        &snapshot,
+                        (fb_w, fb_h),
+                        scale,
+                        &theme,
+                        render_state,
+                    );
+                }
+                st.render_count = st.render_count.saturating_add(1);
+            }
+
+            if let Some(sb) = scrollbar_weak.upgrade() {
+                sb.queue_draw();
+            }
+
+            glib::Propagation::Stop
+        });
+    }
+
+    fn setup_scrollbar(&self) {
+        let state_rc = Rc::clone(&self.state);
+        self.scrollbar.set_draw_func(move |_area, cr, w, h| {
+            let st = state_rc.borrow();
+            let has_ticks = !st.search_matches.is_empty();
+            if !st.scrollbar_visible && !st.scrollbar_hovered && !st.scrollbar_dragging && !has_ticks {
+                return;
+            }
+            let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
+            let snap = st.session.snapshot(&theme, None, None);
+            if snap.history_size == 0 && !has_ticks {
+                return;
+            }
+            let (top_line, bottom_line) = st.session.topmost_and_bottommost();
+            let span = (bottom_line - top_line + 1).max(1) as f64;
+
+            // Prompt & failed-command tick marks
+            if st.scrollbar_visible || st.scrollbar_hovered || st.scrollbar_dragging {
+                for (pline, exit_code) in st.session.active_prompt_lines() {
+                    let y = ((pline - top_line) as f64 / span) * (h as f64 - 8.0) + 4.0;
+                    if matches!(exit_code, Some(c) if c != 0) {
+                        let [r, g, b] = theme.error.dot.to_f32_array();
+                        cr.set_source_rgba(r as f64, g as f64, b as f64, 0.85);
+                        cr.rectangle(w as f64 - 10.0, y, 7.0, 2.0);
+                    } else {
+                        let [r, g, b, a] = theme.scroll_mark_prompt.to_f32_array();
+                        cr.set_source_rgba(r as f64, g as f64, b as f64, a as f64);
+                        cr.rectangle(w as f64 - 8.0, y, 5.0, 1.5);
+                    }
+                    let _ = cr.fill();
+                }
+            }
+
+            // Search match tick marks
+            if !st.search_matches.is_empty() {
+                let [r, g, b] = theme.scroll_mark_match.to_f32_array();
+                cr.set_source_rgba(r as f64, g as f64, b as f64, 0.90);
+                for m in &st.search_matches {
+                    let y = ((m.line - top_line) as f64 / span) * (h as f64 - 8.0) + 4.0;
+                    cr.rectangle(w as f64 - 11.0, y, 8.0, 2.0);
+                    let _ = cr.fill();
+                }
+            }
+
+            if snap.history_size == 0 {
+                return;
+            }
+            let total = (snap.history_size + snap.rows) as f64;
+            let visible = snap.rows as f64;
+            let thumb_h = ((visible / total) * h as f64).max(32.0).min(h as f64 - 8.0);
+            let max_y = (h as f64 - 8.0 - thumb_h).max(0.0);
+            let frac = 1.0 - (snap.display_offset as f64 / snap.history_size as f64);
+            let thumb_y = 4.0 + frac * max_y;
+
+            let thumb_w = if st.scrollbar_hovered || st.scrollbar_dragging {
+                8.0
+            } else {
+                4.0
+            };
+            let thumb_x = w as f64 - 3.0 - thumb_w;
+            let col = if st.scrollbar_dragging {
+                theme.scroll_thumb_drag
+            } else if st.scrollbar_hovered {
+                theme.scroll_thumb_hover
+            } else {
+                theme.scroll_thumb_idle
+            };
+            let [r, g, b, a] = col.to_f32_array();
+            cr.set_source_rgba(r as f64, g as f64, b as f64, a as f64);
+            rounded_rect(cr, thumb_x, thumb_y, thumb_w, thumb_h, thumb_w / 2.0);
+            let _ = cr.fill();
+        });
+
+        let motion = gtk4::EventControllerMotion::new();
+        let state_rc = Rc::clone(&self.state);
+        let sb_weak = self.scrollbar.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            let mut st = state_rc.borrow_mut();
+            st.scrollbar_hovered = true;
+            st.scrollbar_visible = true;
+            if let Some(sb) = sb_weak.upgrade() {
+                sb.queue_draw();
+            }
+        });
+        let state_rc = Rc::clone(&self.state);
+        let sb_weak = self.scrollbar.downgrade();
+        motion.connect_leave(move |_| {
+            let mut st = state_rc.borrow_mut();
+            st.scrollbar_hovered = false;
+            if let Some(sb) = sb_weak.upgrade() {
+                sb.queue_draw();
+            }
+        });
+        self.scrollbar.add_controller(motion);
+
+        let drag = gtk4::GestureDrag::new();
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        let sb_weak = self.scrollbar.downgrade();
+        drag.connect_drag_update(move |gesture, _dx, dy| {
+            let Some((_, start_y)) = gesture.start_point() else {
+                return;
+            };
+            let h = sb_weak.upgrade().map(|s| s.height() as f64).unwrap_or(1.0).max(1.0);
+            let y = (start_y + dy).clamp(0.0, h);
+            let frac = 1.0 - (y / h);
+            let mut st = state_rc.borrow_mut();
+            st.scrollbar_dragging = true;
+            let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
+            let hist = st.session.snapshot(&theme, None, None).history_size;
+            let target = (frac * hist as f64).round() as usize;
+            st.session.scroll_to_offset(target);
+            if let Some(gl) = gl_weak.upgrade() {
+                gl.queue_render();
+            }
+        });
+        let state_rc = Rc::clone(&self.state);
+        drag.connect_drag_end(move |_, _, _| {
+            state_rc.borrow_mut().scrollbar_dragging = false;
+        });
+        self.scrollbar.add_controller(drag);
+    }
+
+    fn setup_input(&self) {
+        // IME context + focus lifecycle
+        let im = gtk4::IMMulticontext::new();
+        im.set_client_widget(Some(&self.gl_area));
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        im.connect_commit(move |_, text| {
+            let mut st = state_rc.borrow_mut();
+            let _ = st.pty.write_all(text.as_bytes());
+            st.session.scroll_to_bottom();
+            st.last_input_at = Instant::now();
+            st.cursor_blink_visible = true;
+            if let Some(gl) = gl_weak.upgrade() {
+                gl.queue_render();
+            }
+        });
+
+        let focus_ctrl = gtk4::EventControllerFocus::new();
+        let im_enter = im.clone();
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        focus_ctrl.connect_enter(move |_| {
+            im_enter.focus_in();
+            {
+                let mut st = state_rc.borrow_mut();
+                st.is_focused = true;
+                st.last_input_at = Instant::now();
+                st.cursor_blink_visible = true;
+            }
+            if let Some(gl) = gl_weak.upgrade() {
+                gl.queue_render();
+            }
+        });
+        let im_leave = im.clone();
+        focus_ctrl.connect_leave(move |_| {
+            im_leave.focus_out();
+        });
+        self.gl_area.add_controller(focus_ctrl);
+
+        let key_ctrl = gtk4::EventControllerKey::new();
+        key_ctrl.set_im_context(Some(&im));
+
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        key_ctrl.connect_key_pressed(move |_, keyval, _keycode, state| {
+            let mods = Modifiers {
+                shift: state.contains(gtk4::gdk::ModifierType::SHIFT_MASK),
+                ctrl: state.contains(gtk4::gdk::ModifierType::CONTROL_MASK),
+                alt: state.contains(gtk4::gdk::ModifierType::ALT_MASK),
+            };
+
+            if mods.ctrl && mods.shift {
+                return glib::Propagation::Proceed;
+            }
+            if mods.alt
+                && !mods.shift
+                && matches!(
+                    keyval,
+                    gtk4::gdk::Key::Left
+                        | gtk4::gdk::Key::Right
+                        | gtk4::gdk::Key::Up
+                        | gtk4::gdk::Key::Down
+                )
+            {
+                return glib::Propagation::Proceed;
+            }
+            if mods.ctrl && !mods.alt {
+                if let Some(ch) = keyval.to_unicode() {
+                    if ch.is_ascii_digit() {
+                        return glib::Propagation::Proceed;
+                    }
+                }
+                if matches!(
+                    keyval,
+                    gtk4::gdk::Key::Page_Up
+                        | gtk4::gdk::Key::Page_Down
+                        | gtk4::gdk::Key::plus
+                        | gtk4::gdk::Key::equal
+                        | gtk4::gdk::Key::minus
+                        | gtk4::gdk::Key::comma
+                ) {
+                    return glib::Propagation::Proceed;
+                }
+            }
+
+            if let Some(term_key) = gdk_to_term_key(keyval) {
+                let mut st = state_rc.borrow_mut();
+                if let Some(bytes) = st.session.encode_key(term_key, mods) {
+                    let _ = st.pty.write_all(&bytes);
+                    st.session.scroll_to_bottom();
+                    st.last_input_at = Instant::now();
+                    st.cursor_blink_visible = true;
+                    if let Some(gl) = gl_weak.upgrade() {
+                        gl.queue_render();
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        key_ctrl.connect_key_released(move |_, keyval, _, _| {
+            if matches!(
+                keyval,
+                gtk4::gdk::Key::Control_L | gtk4::gdk::Key::Control_R
+            ) {
+                state_rc.borrow_mut().ctrl_held = false;
+                if let Some(gl) = gl_weak.upgrade() {
+                    gl.queue_render();
+                }
+            }
+        });
+        self.gl_area.add_controller(key_ctrl);
+
+        // Mouse click & multi-click selection + Ctrl+Click link
+        let left_click = gtk4::GestureClick::new();
+        left_click.set_button(1);
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        let pane_clone = self.clone();
+        left_click.connect_pressed(move |gesture, n_press, x, y| {
+            let focus_cb = state_rc.borrow().on_focus_requested.clone();
+            if let Some(cb) = focus_cb {
+                cb();
+            }
+            pane_clone.grab_terminal_focus();
+            let mods = gesture.current_event_state();
+            let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let Some((col, row)) = pane_clone.pixel_to_cell(x, y) else {
+                return;
+            };
+            if ctrl && n_press == 1 {
+                let uri = state_rc.borrow().session.hyperlink_at(col, row);
+                if let Some(uri) = uri {
+                    let _ = gtk4::gio::AppInfo::launch_default_for_uri(
+                        &uri,
+                        gtk4::gio::AppLaunchContext::NONE,
+                    );
+                    return;
+                }
+            }
+
+            let mut st = state_rc.borrow_mut();
+            match n_press {
+                2 => st.session.select_word(col, row),
+                3 => st.session.select_line(col, row),
+                _ => st.session.start_simple_selection(col, row),
+            }
+            if let Some(gl) = gl_weak.upgrade() {
+                gl.queue_render();
+            }
+        });
+        self.gl_area.add_controller(left_click);
+
+        let drag_sel = gtk4::GestureDrag::new();
+        drag_sel.set_button(1);
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak = self.gl_area.downgrade();
+        let pane_clone = self.clone();
+        drag_sel.connect_drag_update(move |gesture, dx, dy| {
+            let Some((sx, sy)) = gesture.start_point() else {
+                return;
+            };
+            if let Some((col, row)) = pane_clone.pixel_to_cell(sx + dx, sy + dy) {
+                state_rc.borrow_mut().session.update_selection(col, row);
+                if let Some(gl) = gl_weak.upgrade() {
+                    gl.queue_render();
+                }
+            }
+        });
+        self.gl_area.add_controller(drag_sel);
+
+        // Right-click native PopoverMenu
+        let right_click = gtk4::GestureClick::new();
+        right_click.set_button(3);
+        let pane_clone = self.clone();
+        let state_rc = Rc::clone(&self.state);
+        right_click.connect_pressed(move |_, _, x, y| {
+            let focus_cb = state_rc.borrow().on_focus_requested.clone();
+            if let Some(cb) = focus_cb {
+                cb();
+            }
+            let menu = gtk4::gio::Menu::new();
+            let sec1 = gtk4::gio::Menu::new();
+            sec1.append(Some("Copy"), Some("win.copy"));
+            sec1.append(Some("Paste"), Some("win.paste"));
+            sec1.append(Some("Select All"), Some("win.select-all"));
+            sec1.append(Some("Copy All Scrollback"), Some("win.copy-all"));
+            menu.append_section(None, &sec1);
+
+            let sec_split = gtk4::gio::Menu::new();
+            sec_split.append(Some("Split Right"), Some("win.split-horizontal"));
+            sec_split.append(Some("Split Down"), Some("win.split-vertical"));
+            sec_split.append(Some("Zoom Pane"), Some("win.toggle-zoom"));
+            menu.append_section(None, &sec_split);
+
+            let sec_tools = gtk4::gio::Menu::new();
+            sec_tools.append(Some("Find…"), Some("win.find"));
+            sec_tools.append(Some("Command Palette…"), Some("win.command-palette"));
+            menu.append_section(None, &sec_tools);
+
+            let sec2 = gtk4::gio::Menu::new();
+            sec2.append(Some("Clear Scrollback"), Some("win.clear-scrollback"));
+            sec2.append(Some("Close Pane"), Some("win.close-tab"));
+            menu.append_section(None, &sec2);
+
+            let pop = gtk4::PopoverMenu::from_model(Some(&menu));
+            pop.set_parent(&pane_clone.gl_area);
+            pop.set_has_arrow(false);
+            pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            pop.popup();
+        });
+        self.gl_area.add_controller(right_click);
+
+        // Motion for cursor & link hover
+        let motion = gtk4::EventControllerMotion::new();
+        let state_rc = Rc::clone(&self.state);
+        let pane_clone = self.clone();
+        let gl_weak = self.gl_area.downgrade();
+        motion.connect_motion(move |ctrl, x, y| {
+            let mods = ctrl.current_event_state();
+            let is_ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let link = pane_clone
+                .pixel_to_cell(x, y)
+                .and_then(|(c, r)| state_rc.borrow().session.hyperlink_at(c, r));
+            let width = pane_clone.gl_area.width().max(1) as f64;
+            let rel_x = x / width;
+            let (changed, hover_cb) = {
+                let mut st = state_rc.borrow_mut();
+                let changed = st.hovered_link != link || st.ctrl_held != is_ctrl;
+                st.hovered_link = link.clone();
+                st.ctrl_held = is_ctrl;
+                (changed, st.on_hover_link.clone())
+            };
+            if let Some(gl) = gl_weak.upgrade() {
+                if link.is_some() && is_ctrl {
+                    gl.set_cursor_from_name(Some("pointer"));
+                } else {
+                    gl.set_cursor_from_name(Some("text"));
+                }
+                if changed {
+                    gl.queue_render();
+                }
+            }
+            if changed {
+                if let Some(cb) = hover_cb {
+                    cb(link.map(|u| (u, is_ctrl)), rel_x);
+                }
+            }
+        });
+        let state_rc = Rc::clone(&self.state);
+        motion.connect_leave(move |_| {
+            let hover_cb = {
+                let mut st = state_rc.borrow_mut();
+                if st.hovered_link.take().is_some() {
+                    st.on_hover_link.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(cb) = hover_cb {
+                cb(None, 0.5);
+            }
+        });
+        self.gl_area.add_controller(motion);
+
+        // Mouse wheel scrollback
+        let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        let pane_clone = self.clone();
+        scroll.connect_scroll(move |_, _dx, dy| {
+            let lines = (-dy * 3.0).round() as i32;
+            if lines != 0 {
+                pane_clone.state.borrow_mut().session.scroll_display(lines);
+                pane_clone.wake_scrollbar();
+                pane_clone.gl_area.queue_render();
+                pane_clone.scrollbar.queue_draw();
+            }
+            glib::Propagation::Stop
+        });
+        self.gl_area.add_controller(scroll);
+    }
+
+    fn pixel_to_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let st = self.state.borrow();
+        let scale = self.gl_area.scale_factor().max(1) as f64;
+        let metrics = st.fonts.metrics();
+        let fb_w = (self.gl_area.width() as f64 * scale).round() as i32;
+        let fb_h = (self.gl_area.height() as f64 * scale).round() as i32;
+        let (ox, oy) = TerminalRenderer::grid_origin(
+            (fb_w, fb_h),
+            st.session.cols(),
+            st.session.rows(),
+            metrics,
+            st.config.terminal.padding_x,
+            st.config.terminal.padding_y,
+            scale,
+        );
+        let px = x * scale - ox as f64;
+        let py = y * scale - oy as f64;
+        let col = (px / metrics.cell_width as f64).floor().max(0.0) as usize;
+        let row = (py / metrics.cell_height as f64).floor().max(0.0) as usize;
+        Some((
+            col.min(st.session.cols().saturating_sub(1)),
+            row.min(st.session.rows().saturating_sub(1)),
+        ))
+    }
+
+    fn wake_scrollbar(&self) {
+        let mut st = self.state.borrow_mut();
+        st.scrollbar_visible = true;
+        if let Some(old) = st.scrollbar_hide_source.take() {
+            old.remove();
+        }
+        let state_rc = Rc::clone(&self.state);
+        let sb_weak = self.scrollbar.downgrade();
+        let src = glib::timeout_add_local_once(Duration::from_millis(900), move || {
+            let mut st = state_rc.borrow_mut();
+            st.scrollbar_hide_source = None;
+            if !st.scrollbar_hovered && !st.scrollbar_dragging {
+                st.scrollbar_visible = false;
+                if let Some(sb) = sb_weak.upgrade() {
+                    sb.queue_draw();
+                }
+            }
+        });
+        st.scrollbar_hide_source = Some(src);
+    }
+
+    fn setup_timers(&self, pane_id: u64) {
+        // Initial drain on idle in case child wrote before registration
+        glib::idle_add_local_once(move || {
+            drain_pane_by_id(pane_id);
+        });
+
+        // Cursor blink timer (500ms, stops after 10s idle)
+        let state_rc = Rc::clone(&self.state);
+        let gl_weak2 = self.gl_area.downgrade();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(gl) = gl_weak2.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let mut st = state_rc.borrow_mut();
+            if !st.config.terminal.cursor_blink || !st.is_focused || !st.window_focused {
+                return glib::ControlFlow::Continue;
+            }
+            if st.last_input_at.elapsed() > Duration::from_secs(10) {
+                if !st.cursor_blink_visible {
+                    st.cursor_blink_visible = true;
+                    gl.queue_render();
+                }
+                return glib::ControlFlow::Continue;
+            }
+            st.cursor_blink_visible = !st.cursor_blink_visible;
+            gl.queue_render();
+            glib::ControlFlow::Continue
+        });
+
+        // 1 Hz /proc foreground process & git context inspector
+        let pane_clone2 = self.clone();
+        let gl_weak3 = self.gl_area.downgrade();
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            if gl_weak3.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let new_meta = {
+                let mut st = pane_clone2.state.borrow_mut();
+                let fg_pid = st.pty.foreground_pid().unwrap_or(st.pty.child_pid() as i32);
+                let mut ctx = inspect_foreground_pid(fg_pid, &st.local_user);
+                if ctx.cwd.is_none() {
+                    ctx.cwd = st.cwd.clone();
+                }
+                if ctx.git_branch.is_none() {
+                    if let Some(cwd) = &st.cwd {
+                        ctx.git_branch = zenterm_pty::git_branch_for_path(cwd);
+                    }
+                }
+                if ctx != st.proc_ctx {
+                    if let Some(c) = ctx.cwd.clone() {
+                        st.cwd = Some(c);
+                    }
+                    st.proc_ctx = ctx;
+                    Some(build_tab_meta(&st))
+                } else {
+                    None
+                }
+            };
+            if let Some(meta) = new_meta {
+                pane_clone2.emit_meta(meta);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+fn drain_pane_by_id(pane_id: u64) {
+    let entry = ACTIVE_PANES.with(|m| {
+        let map = m.borrow();
+        map.get(&pane_id).and_then(|e| {
+            e.state
+                .upgrade()
+                .map(|st| (st, e.gl_area.clone(), e.frame.clone()))
+        })
+    });
+
+    let Some((state_rc, gl_weak, frame_weak)) = entry else {
+        ACTIVE_PANES.with(|m| {
+            m.borrow_mut().remove(&pane_id);
+        });
+        return;
+    };
+
+    let mut closed = false;
+    let mut got_data = false;
+    let mut bell_ring = false;
+    let mut meta_dirty = false;
+    let mut pty_replies = Vec::new();
+    let mut osc52_clip: Option<String> = None;
+
+    {
+        let mut st = state_rc.borrow_mut();
+        loop {
+            match st.pty.try_recv() {
+                Ok(PtyOutput::Data(bytes)) => {
+                    got_data = true;
+                    let events = st.session.feed(&bytes);
+                    for ev in events {
+                        match ev {
+                            VtEvent::TitleChanged(t) => {
+                                st.app_title = t;
+                                meta_dirty = true;
+                            }
+                            VtEvent::CwdChanged(p) => {
+                                st.proc_ctx.git_branch = zenterm_pty::git_branch_for_path(&p);
+                                st.cwd = Some(p);
+                                meta_dirty = true;
+                            }
+                            VtEvent::PromptMark(mark) => match mark {
+                                zenterm_vt::PromptMark::CommandExecuted => {
+                                    st.command_started_at = Some(Instant::now());
+                                    st.last_command_duration = None;
+                                    meta_dirty = true;
+                                }
+                                zenterm_vt::PromptMark::CommandFinished { exit_code } => {
+                                    st.last_command_duration =
+                                        st.command_started_at.map(|t| t.elapsed());
+                                    st.command_started_at = None;
+                                    st.last_exit_code = exit_code;
+                                    meta_dirty = true;
+                                }
+                                _ => {}
+                            },
+                            VtEvent::Progress(p) => {
+                                st.progress = match p {
+                                    ProgressState::Hidden => None,
+                                    other => Some(other),
+                                };
+                                meta_dirty = true;
+                            }
+                            VtEvent::Bell => {
+                                bell_ring = true;
+                                if !st.is_focused || !st.window_focused {
+                                    st.has_unseen_bell = true;
+                                    meta_dirty = true;
+                                }
+                            }
+                            VtEvent::ClipboardWrite(text) => {
+                                osc52_clip = Some(text);
+                            }
+                            VtEvent::PtyWrite(reply) => {
+                                pty_replies.push(reply);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(PtyOutput::Closed) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        for reply in pty_replies {
+            let _ = st.pty.write_all(reply.as_bytes());
+        }
+    }
+
+    if let Some(text) = osc52_clip {
+        if let Some(display) = gtk4::gdk::Display::default() {
+            display.clipboard().set_text(&text);
+        }
+    }
+
+    if bell_ring {
+        let mut st = state_rc.borrow_mut();
+        if st.config.terminal.visual_bell {
+            let now = Instant::now();
+            if st.bell_cooldown_until.is_none_or(|t| now >= t) {
+                st.bell_cooldown_until = Some(now + Duration::from_millis(500));
+                if let Some(f) = frame_weak.upgrade() {
+                    f.add_css_class("bell");
+                }
+                if let Some(old) = st.bell_source.take() {
+                    old.remove();
+                }
+                let fw = frame_weak.clone();
+                let sr = Rc::clone(&state_rc);
+                let src = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if let Some(f) = fw.upgrade() {
+                        f.remove_css_class("bell");
+                    }
+                    sr.borrow_mut().bell_source = None;
+                });
+                st.bell_source = Some(src);
+            }
+        }
+    }
+
+    if meta_dirty {
+        let (meta, cb) = {
+            let st = state_rc.borrow();
+            (build_tab_meta(&st), st.on_meta_changed.clone())
+        };
+        if let Some(cb) = cb {
+            cb(meta);
+        }
+    }
+
+    if got_data {
+        if let Some(gl) = gl_weak.upgrade() {
+            gl.queue_render();
+        }
+    }
+
+    if closed {
+        ACTIVE_PANES.with(|m| {
+            m.borrow_mut().remove(&pane_id);
+        });
+        let cb = state_rc.borrow().on_close_requested.clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+fn build_tab_meta(st: &PaneState) -> TabMeta {
+    let cwd_title = st.cwd.as_deref().map(format_cwd_basename);
+    let fg_title = st.proc_ctx.foreground_name.clone();
+    let title = st
+        .custom_title
+        .clone()
+        .or_else(|| {
+            st.app_title
+                .as_ref()
+                .filter(|t| !t.trim().is_empty())
+                .cloned()
+        })
+        .or(cwd_title)
+        .or(fg_title)
+        .unwrap_or_else(|| "shell".to_string());
+
+    let icon = st
+        .proc_ctx
+        .foreground_name
+        .as_deref()
+        .and_then(process_icon)
+        .unwrap_or("\u{f489}")
+        .to_string();
+
+    let kind = st.proc_ctx.kind();
+    let chip_label = match kind {
+        ContextKind::Root => Some("root".to_string()),
+        ContextKind::Container => st.proc_ctx.container.clone(),
+        ContextKind::Ssh => st.proc_ctx.ssh_target.clone(),
+        ContextKind::Local => None,
+    };
+
+    TabMeta {
+        title,
+        custom_title: st.custom_title.clone(),
+        icon,
+        branch: st.proc_ctx.git_branch.clone(),
+        chip_label,
+        context_kind: kind,
+        full_cwd: st.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        pid: st.pty.foreground_pid().unwrap_or(st.pty.child_pid() as i32) as u32,
+        foreground_name: st.proc_ctx.foreground_name.clone(),
+        is_busy: st.command_started_at.is_some(),
+        command_started_at: st.command_started_at,
+        last_command_duration: st.last_command_duration,
+        last_exit_code: st.last_exit_code,
+        progress: st.progress,
+        has_bell: st.has_unseen_bell,
+    }
+}
+
+fn format_cwd_basename(path: &std::path::Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if path == std::path::Path::new(&home) {
+            return "~".to_string();
+        }
+    }
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_string())
+}
+
+fn rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let deg = std::f64::consts::PI / 180.0;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -90.0 * deg, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, 90.0 * deg);
+    cr.arc(x + r, y + h - r, r, 90.0 * deg, 180.0 * deg);
+    cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
+    cr.close_path();
+}
+
+fn gdk_to_term_key(key: gtk4::gdk::Key) -> Option<TermKey> {
+    use gtk4::gdk::Key;
+    match key {
+        Key::Return | Key::KP_Enter => Some(TermKey::Enter),
+        Key::Tab => Some(TermKey::Tab),
+        Key::ISO_Left_Tab => Some(TermKey::BackTab),
+        Key::BackSpace => Some(TermKey::Backspace),
+        Key::Escape => Some(TermKey::Escape),
+        Key::Up | Key::KP_Up => Some(TermKey::Up),
+        Key::Down | Key::KP_Down => Some(TermKey::Down),
+        Key::Left | Key::KP_Left => Some(TermKey::Left),
+        Key::Right | Key::KP_Right => Some(TermKey::Right),
+        Key::Home | Key::KP_Home => Some(TermKey::Home),
+        Key::End | Key::KP_End => Some(TermKey::End),
+        Key::Page_Up | Key::KP_Page_Up => Some(TermKey::PageUp),
+        Key::Page_Down | Key::KP_Page_Down => Some(TermKey::PageDown),
+        Key::Insert | Key::KP_Insert => Some(TermKey::Insert),
+        Key::Delete | Key::KP_Delete => Some(TermKey::Delete),
+        Key::F1 => Some(TermKey::F(1)),
+        Key::F2 => Some(TermKey::F(2)),
+        Key::F3 => Some(TermKey::F(3)),
+        Key::F4 => Some(TermKey::F(4)),
+        Key::F5 => Some(TermKey::F(5)),
+        Key::F6 => Some(TermKey::F(6)),
+        Key::F7 => Some(TermKey::F(7)),
+        Key::F8 => Some(TermKey::F(8)),
+        Key::F9 => Some(TermKey::F(9)),
+        Key::F10 => Some(TermKey::F(10)),
+        Key::F11 => Some(TermKey::F(11)),
+        Key::F12 => Some(TermKey::F(12)),
+        _ => key.to_unicode().map(TermKey::Char),
+    }
+}

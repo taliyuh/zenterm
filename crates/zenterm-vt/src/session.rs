@@ -1,0 +1,1060 @@
+use crate::firewall::SecurityAndExtensionFilter;
+use crate::images::{ImageStore, DEFAULT_IMAGE_BUDGET_BYTES};
+use crate::types::{
+    CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, Modifiers,
+    PasteFlag, PasteSafetyReport, QuickSelectKind, QuickSelectMatch, RenderSnapshot,
+    SearchMatch, SearchQuery, SemanticZoneTracker, TermKey, VtEvent,
+};
+use alacritty_terminal::event::{Event as AlacEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacCursorShape, NamedColor, Processor, Rgb};
+use regex::RegexBuilder;
+use std::sync::{Arc, Mutex};
+use zenterm_config::{PasteConfig, PasteGuardMode, SecurityConfig, ThemePalette};
+
+#[derive(Debug, Clone, Copy)]
+struct TermDimensions {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for TermDimensions {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+#[derive(Clone, Default)]
+struct EventBridge {
+    pending: Arc<Mutex<Vec<VtEvent>>>,
+}
+
+impl EventBridge {
+    fn drain(&self) -> Vec<VtEvent> {
+        let mut g = self.pending.lock().expect("vt event bridge poisoned");
+        std::mem::take(&mut *g)
+    }
+}
+
+impl EventListener for EventBridge {
+    fn send_event(&self, event: AlacEvent) {
+        let mapped = match event {
+            AlacEvent::Bell => Some(VtEvent::Bell),
+            AlacEvent::PtyWrite(s) => Some(VtEvent::PtyWrite(s)),
+            AlacEvent::Wakeup => Some(VtEvent::Wakeup),
+            AlacEvent::Title(t) => Some(VtEvent::TitleChanged(Some(t))),
+            AlacEvent::ResetTitle => Some(VtEvent::TitleChanged(None)),
+            _ => None,
+        };
+        if let Some(ev) = mapped {
+            self.pending
+                .lock()
+                .expect("vt event bridge poisoned")
+                .push(ev);
+        }
+    }
+}
+
+pub struct TerminalSession {
+    term: Term<EventBridge>,
+    processor: Processor,
+    events: EventBridge,
+    firewall: SecurityAndExtensionFilter,
+    pub zones: SemanticZoneTracker,
+    pub hyperlinks: HyperlinkTable,
+    pub images: ImageStore,
+    paste_cfg: PasteConfig,
+    dirty: bool,
+}
+
+impl TerminalSession {
+    pub fn new(
+        cols: u16,
+        rows: u16,
+        scrollback_lines: usize,
+        security_cfg: SecurityConfig,
+        paste_cfg: PasteConfig,
+    ) -> Self {
+        let dims = TermDimensions {
+            cols: cols.max(2) as usize,
+            rows: rows.max(2) as usize,
+        };
+        let mut tcfg = TermConfig::default();
+        tcfg.scrolling_history = scrollback_lines;
+        tcfg.osc52 = alacritty_terminal::term::Osc52::Disabled;
+
+        let events = EventBridge::default();
+        let term = Term::new(tcfg, &dims, events.clone());
+        Self {
+            term,
+            processor: Processor::new(),
+            events,
+            firewall: SecurityAndExtensionFilter::new(security_cfg),
+            zones: SemanticZoneTracker::default(),
+            hyperlinks: HyperlinkTable::default(),
+            images: ImageStore::new(DEFAULT_IMAGE_BUDGET_BYTES),
+            paste_cfg,
+            dirty: true,
+        }
+    }
+
+    pub fn update_configs(&mut self, security_cfg: SecurityConfig, paste_cfg: PasteConfig) {
+        self.firewall.update_security(security_cfg);
+        self.paste_cfg = paste_cfg;
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        if self.term.is_focused != focused {
+            self.term.is_focused = focused;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<VtEvent> {
+        let (sanitized, positioned) = self.firewall.process_with_offsets(bytes);
+        let mut out_events = Vec::with_capacity(positioned.len());
+        let mut cursor_pos = 0usize;
+
+        for (offset, ev) in positioned {
+            if offset > cursor_pos {
+                self.advance_and_shift_zones(&sanitized[cursor_pos..offset]);
+                cursor_pos = offset;
+            }
+            match &ev {
+                VtEvent::PromptMark(mark) => {
+                    let cursor_line = self.term.grid().cursor.point.line.0;
+                    self.zones.on_mark(cursor_line, *mark);
+                }
+                VtEvent::HyperlinkStart { id, uri } => {
+                    self.hyperlinks.record(id.clone(), uri.clone());
+                }
+                VtEvent::KittyGraphicsChunk(payload) => {
+                    let pt = self.term.grid().cursor.point;
+                    self.images.handle_kitty_chunk(payload, pt.line.0, pt.column.0);
+                    self.dirty = true;
+                }
+                VtEvent::SixelPayload(payload) => {
+                    let pt = self.term.grid().cursor.point;
+                    self.images.handle_sixel(payload, pt.line.0, pt.column.0);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            out_events.push(ev);
+        }
+
+        if cursor_pos < sanitized.len() {
+            self.advance_and_shift_zones(&sanitized[cursor_pos..]);
+        }
+
+        let mut bridge_events = self.events.drain();
+        out_events.append(&mut bridge_events);
+        out_events
+    }
+
+    fn advance_and_shift_zones(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let prev_history = self.term.grid().history_size() as i32;
+        self.processor.advance(&mut self.term, bytes);
+        let new_history = self.term.grid().history_size() as i32;
+        let delta = new_history - prev_history;
+        if delta > 0 {
+            let min_line = self.term.topmost_line().0;
+            self.zones.shift_lines(delta, min_line);
+            self.images.shift_lines(delta, min_line);
+        }
+        self.dirty = true;
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let dims = TermDimensions {
+            cols: cols.max(2) as usize,
+            rows: rows.max(2) as usize,
+        };
+        self.term.resize(dims);
+        self.dirty = true;
+    }
+
+    pub fn cols(&self) -> usize {
+        self.term.columns()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.term.screen_lines()
+    }
+
+    pub fn scroll_display(&mut self, delta_lines: i32) {
+        if delta_lines != 0 {
+            self.term.scroll_display(Scroll::Delta(delta_lines));
+            self.dirty = true;
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.dirty = true;
+        }
+    }
+
+    pub fn scroll_to_offset(&mut self, target_offset: usize) {
+        let cur = self.term.grid().display_offset() as i32;
+        let delta = target_offset as i32 - cur;
+        self.scroll_display(delta);
+    }
+
+    pub fn scroll_to_prompt(&mut self, direction: i32) -> bool {
+        if self.zones.zones.is_empty() || direction == 0 {
+            return false;
+        }
+        let current_top = -(self.term.grid().display_offset() as i32);
+        let target_line = if direction < 0 {
+            self.zones
+                .zones
+                .iter()
+                .rev()
+                .map(|z| z.prompt_line)
+                .find(|&line| line < current_top)
+        } else {
+            self.zones
+                .zones
+                .iter()
+                .map(|z| z.prompt_line)
+                .find(|&line| line > current_top)
+        };
+
+        if let Some(line) = target_line {
+            let max_history = self.term.grid().history_size() as i32;
+            let desired_offset = (-line).clamp(0, max_history) as usize;
+            self.scroll_to_offset(desired_offset);
+            true
+        } else if direction > 0 && self.term.grid().display_offset() > 0 {
+            self.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn start_simple_selection(&mut self, col: usize, row: usize) {
+        self.start_selection(col, row, SelectionType::Simple);
+    }
+
+    pub fn start_selection(&mut self, col: usize, row: usize, kind: SelectionType) {
+        let point = self.viewport_to_grid_point(col, row);
+        self.term.selection = Some(Selection::new(kind, point, Side::Left));
+        self.dirty = true;
+    }
+
+    pub fn update_selection(&mut self, col: usize, row: usize) {
+        let point = self.viewport_to_grid_point(col, row);
+        if let Some(sel) = &mut self.term.selection {
+            sel.update(point, Side::Right);
+            self.dirty = true;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.term.selection.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        let topmost = self.term.topmost_line();
+        let bottommost = self.term.bottommost_line();
+        let last_col = self.term.last_column();
+        let mut sel = Selection::new(SelectionType::Simple, Point::new(topmost, Column(0)), Side::Left);
+        sel.update(Point::new(bottommost, last_col), Side::Right);
+        self.term.selection = Some(sel);
+        self.dirty = true;
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.term.grid_mut().clear_history();
+        self.zones.zones.clear();
+        self.dirty = true;
+    }
+
+    pub fn copy_all_scrollback(&self) -> String {
+        let grid = self.term.grid();
+        let topmost = self.term.topmost_line().0;
+        let bottommost = self.term.bottommost_line().0;
+        let cols = self.term.columns();
+        let mut lines_out = Vec::new();
+        let mut current = String::new();
+
+        for l in topmost..=bottommost {
+            let row = &grid[Line(l)];
+            let mut line_str = String::with_capacity(cols);
+            let mut wrapped = false;
+            for c_idx in 0..cols {
+                let cell = &row[Column(c_idx)];
+                if c_idx + 1 == cols && cell.flags.contains(Flags::WRAPLINE) {
+                    wrapped = true;
+                }
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                line_str.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &zc in zw {
+                        line_str.push(zc);
+                    }
+                }
+            }
+            if wrapped {
+                current.push_str(&line_str);
+            } else {
+                let trimmed = line_str.trim_end_matches(' ');
+                current.push_str(trimmed);
+                lines_out.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            lines_out.push(current.trim_end_matches(' ').to_string());
+        }
+        while lines_out.last().is_some_and(|s| s.is_empty()) {
+            lines_out.pop();
+        }
+        lines_out.join("\n")
+    }
+
+    pub fn snapshot(
+        &self,
+        theme: &ThemePalette,
+        active_search: Option<&[SearchMatch]>,
+        current_match_idx: Option<usize>,
+    ) -> RenderSnapshot {
+        let content = self.term.renderable_content();
+        let cols = self.term.columns();
+        let rows = self.term.screen_lines();
+        let display_offset = content.display_offset;
+        let alt_screen = content.mode.contains(TermMode::ALT_SCREEN);
+        let history_size = self.term.grid().history_size();
+
+        let mut cells = Vec::with_capacity(cols * rows);
+        let mut edge_bg: Option<[u8; 3]> = None;
+
+        for indexed in content.display_iter {
+            let pt = indexed.point;
+            let row = (pt.line.0 + display_offset as i32) as usize;
+            let col = pt.column.0;
+            if row >= rows || col >= cols {
+                continue;
+            }
+            let cell = indexed.cell;
+            let (mut fg, mut bg, mut default_bg) = resolve_cell_colors(cell, theme, content.colors);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+                default_bg = bg == [theme.bg.r, theme.bg.g, theme.bg.b];
+            }
+            if cell.flags.contains(Flags::HIDDEN) {
+                fg = bg;
+            }
+            if alt_screen && !default_bg && (row == 0 || col == 0 || row + 1 == rows || col + 1 == cols) {
+                edge_bg.get_or_insert(bg);
+            }
+
+            let selected = content
+                .selection
+                .is_some_and(|sel| sel.contains(pt));
+
+            let mut is_match = false;
+            let mut is_current = false;
+            if let Some(matches) = active_search {
+                for (idx, m) in matches.iter().enumerate() {
+                    if m.line == pt.line.0 && col >= m.start_col && col <= m.end_col {
+                        is_match = true;
+                        if current_match_idx == Some(idx) {
+                            is_current = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            cells.push(CellSnapshot {
+                col,
+                row,
+                c: cell.c,
+                zerowidth: cell.zerowidth().map(|z| z.to_vec()).unwrap_or_default(),
+                fg,
+                bg,
+                default_bg,
+                flags: CellFlags {
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.contains(Flags::UNDERLINE),
+                    double_underline: cell.flags.contains(Flags::DOUBLE_UNDERLINE),
+                    undercurl: cell.flags.contains(Flags::UNDERCURL),
+                    dotted_underline: cell.flags.contains(Flags::DOTTED_UNDERLINE),
+                    dashed_underline: cell.flags.contains(Flags::DASHED_UNDERLINE),
+                    strikeout: cell.flags.contains(Flags::STRIKEOUT),
+                    dim: cell.flags.contains(Flags::DIM),
+                    inverse: cell.flags.contains(Flags::INVERSE),
+                    hidden: cell.flags.contains(Flags::HIDDEN),
+                    wide_char: cell.flags.contains(Flags::WIDE_CHAR),
+                    wide_char_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+                },
+                selected,
+                search_match: is_match,
+                search_current: is_current,
+                hyperlink_uri: cell.hyperlink().map(|h| h.uri().to_string()),
+            });
+        }
+
+        let cursor_vp_line = content.cursor.point.line.0 + display_offset as i32;
+        let cursor_visible = cursor_vp_line >= 0
+            && (cursor_vp_line as usize) < rows
+            && content.cursor.shape != AlacCursorShape::Hidden;
+
+        let cursor_shape = match content.cursor.shape {
+            AlacCursorShape::Block => CursorShape::Block,
+            AlacCursorShape::Underline => CursorShape::Underline,
+            AlacCursorShape::Beam => CursorShape::Beam,
+            AlacCursorShape::HollowBlock => CursorShape::HollowBlock,
+            AlacCursorShape::Hidden => CursorShape::Hidden,
+        };
+
+        RenderSnapshot {
+            cols,
+            rows,
+            cells,
+            cursor: CursorSnapshot {
+                col: content.cursor.point.column.0,
+                row: cursor_vp_line.max(0) as usize,
+                shape: cursor_shape,
+                visible: cursor_visible,
+            },
+            display_offset,
+            history_size,
+            alt_screen,
+            edge_bg,
+            images: self.images.visible_images(display_offset, rows),
+        }
+    }
+
+    pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, regex::Error> {
+        if query.pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pat = if query.regex {
+            if query.whole_word {
+                format!(r"\b(?:{})\b", query.pattern)
+            } else {
+                query.pattern.clone()
+            }
+        } else {
+            let escaped = regex::escape(&query.pattern);
+            if query.whole_word {
+                format!(r"\b{escaped}\b")
+            } else {
+                escaped
+            }
+        };
+
+        let re = RegexBuilder::new(&pat)
+            .case_insensitive(!query.case_sensitive)
+            .build()?;
+
+        let grid = self.term.grid();
+        let topmost = self.term.topmost_line().0;
+        let bottommost = self.term.bottommost_line().0;
+        let cols = self.term.columns();
+        let mut matches = Vec::new();
+
+        for l in topmost..=bottommost {
+            let row = &grid[Line(l)];
+            let mut text = String::with_capacity(cols);
+            let mut byte_to_col = Vec::with_capacity(cols + 1);
+            for c_idx in 0..cols {
+                let cell = &row[Column(c_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let byte_start = text.len();
+                text.push(cell.c);
+                while byte_to_col.len() <= text.len() {
+                    byte_to_col.push(c_idx);
+                }
+                let _ = byte_start;
+            }
+            for m in re.find_iter(&text) {
+                if m.start() < byte_to_col.len() && m.end() > 0 {
+                    let start_col = byte_to_col[m.start()];
+                    let end_col = byte_to_col[(m.end() - 1).min(byte_to_col.len() - 1)];
+                    matches.push(SearchMatch {
+                        line: l,
+                        start_col,
+                        end_col,
+                    });
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    pub fn find_quick_select_matches(&self) -> Vec<QuickSelectMatch> {
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let rows = self.term.screen_lines();
+        let cols = self.term.columns();
+
+        let patterns: [(QuickSelectKind, &str); 5] = [
+            (QuickSelectKind::Url, r#"https?://[^\s<>\[\]()'"`]+"#),
+            (
+                QuickSelectKind::Uuid,
+                r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+            ),
+            (
+                QuickSelectKind::IpAddr,
+                r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b",
+            ),
+            (
+                QuickSelectKind::Path,
+                r"(?:~|/|\./|\.\./)[A-Za-z0-9._/\-~]+",
+            ),
+            (QuickSelectKind::GitSha, r"\b[0-9a-f]{7,40}\b"),
+        ];
+        let compiled: Vec<_> = patterns
+            .iter()
+            .filter_map(|(k, p)| regex::Regex::new(p).ok().map(|r| (*k, r)))
+            .collect();
+
+        let mut raw_matches = Vec::new();
+        for row_idx in 0..rows {
+            let grid_line = Line(row_idx as i32 - display_offset);
+            let row = &grid[grid_line];
+            let mut text = String::with_capacity(cols);
+            let mut byte_to_col = Vec::with_capacity(cols + 1);
+            for c_idx in 0..cols {
+                let cell = &row[Column(c_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(cell.c);
+                while byte_to_col.len() <= text.len() {
+                    byte_to_col.push(c_idx);
+                }
+            }
+
+            let mut occupied = vec![false; cols];
+            for (kind, re) in &compiled {
+                for m in re.find_iter(&text) {
+                    if m.start() >= byte_to_col.len() || m.end() == 0 {
+                        continue;
+                    }
+                    let start_col = byte_to_col[m.start()];
+                    let end_col = byte_to_col[(m.end() - 1).min(byte_to_col.len() - 1)];
+                    if (start_col..=end_col).any(|c| occupied.get(c).copied().unwrap_or(false)) {
+                        continue;
+                    }
+                    for c in start_col..=end_col {
+                        if let Some(slot) = occupied.get_mut(c) {
+                            *slot = true;
+                        }
+                    }
+                    raw_matches.push((row_idx, start_col, end_col, m.as_str().to_string(), *kind));
+                }
+            }
+        }
+
+        let labels = generate_hint_labels(raw_matches.len());
+        raw_matches
+            .into_iter()
+            .zip(labels)
+            .map(|((row, start_col, end_col, text, kind), label)| QuickSelectMatch {
+                row,
+                start_col,
+                end_col,
+                text,
+                label,
+                kind,
+            })
+            .collect()
+    }
+
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn inspect_paste(&self, text: &str) -> PasteSafetyReport {
+        let mut flags = Vec::new();
+        let mut dangerous = false;
+
+        let mut ctl_labels = Vec::new();
+        for ch in text.chars() {
+            if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+                dangerous = true;
+                let lbl = if ch == '\x1b' {
+                    "ESC".to_string()
+                } else if (ch as u32) < 32 {
+                    format!("^{}", ((ch as u8) + b'@') as char)
+                } else {
+                    format!("U+{:04X}", ch as u32)
+                };
+                if !ctl_labels.contains(&lbl) {
+                    ctl_labels.push(lbl);
+                }
+            }
+        }
+        if !ctl_labels.is_empty() {
+            flags.push(PasteFlag::ControlChars(ctl_labels));
+        }
+
+        if text.contains("\x1b[201~") {
+            dangerous = true;
+            flags.push(PasteFlag::BracketedPasteEscape);
+        }
+
+        let lines: Vec<&str> = text.lines().collect();
+        let line_count = lines.len().max(1);
+        let is_multiline = text.contains('\n') || text.contains('\r');
+        if is_multiline && !self.bracketed_paste_enabled() {
+            flags.push(PasteFlag::UnbracketedMultiline { line_count });
+        }
+
+        if text.len() > self.paste_cfg.max_unconfirmed_bytes {
+            flags.push(PasteFlag::Oversized { bytes: text.len() });
+        }
+
+        if text.ends_with('\n') || text.ends_with('\r') {
+            flags.push(PasteFlag::TrailingNewline);
+        }
+
+        let requires_confirmation = match self.paste_cfg.guard {
+            PasteGuardMode::Off => false,
+            PasteGuardMode::Always => !text.is_empty(),
+            PasteGuardMode::Smart => {
+                dangerous
+                    || (is_multiline && !self.bracketed_paste_enabled())
+                    || text.len() > self.paste_cfg.max_unconfirmed_bytes
+            }
+        };
+
+        let preview_lines: Vec<String> = lines.iter().take(8).map(|s| (*s).to_string()).collect();
+        let remaining_lines = lines.len().saturating_sub(8);
+
+        PasteSafetyReport {
+            requires_confirmation,
+            dangerous,
+            line_count,
+            byte_len: text.len(),
+            flags,
+            preview_lines,
+            remaining_lines,
+        }
+    }
+
+    pub fn sanitize_paste(
+        text: &str,
+        strip_controls: bool,
+        join_lines: bool,
+        strip_trailing_newline: bool,
+    ) -> String {
+        let mut out = if strip_controls {
+            text.replace("\x1b[201~", "")
+                .chars()
+                .filter(|&c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                .collect::<String>()
+        } else {
+            text.to_string()
+        };
+
+        if strip_trailing_newline {
+            while out.ends_with('\n') || out.ends_with('\r') {
+                out.pop();
+            }
+        }
+
+        if join_lines {
+            out = out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+
+        out
+    }
+
+    pub fn format_paste_for_pty(&self, text: &str) -> Vec<u8> {
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.bracketed_paste_enabled() {
+            let safe_inner = normalized.replace("\x1b[201~", "");
+            let mut out = Vec::with_capacity(safe_inner.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(safe_inner.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            normalized.into_bytes()
+        }
+    }
+
+    pub fn encode_key(&self, key: TermKey, mods: Modifiers) -> Option<Vec<u8>> {
+        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
+        let mod_param = 1
+            + u8::from(mods.shift)
+            + (u8::from(mods.alt) * 2)
+            + (u8::from(mods.ctrl) * 4);
+
+        let seq = match key {
+            TermKey::Char(ch) => {
+                if mods.ctrl && ch.is_ascii() {
+                    let lower = ch.to_ascii_lowercase();
+                    let ctrl_byte = match lower {
+                        '@' | ' ' => Some(0x00),
+                        'a'..='z' => Some((lower as u8) - b'a' + 1),
+                        '[' => Some(0x1B),
+                        '\\' => Some(0x1C),
+                        ']' => Some(0x1D),
+                        '^' => Some(0x1E),
+                        '_' => Some(0x1F),
+                        '?' => Some(0x7F),
+                        _ => None,
+                    };
+                    if let Some(b) = ctrl_byte {
+                        let mut v = Vec::new();
+                        if mods.alt {
+                            v.push(0x1B);
+                        }
+                        v.push(b);
+                        return Some(v);
+                    }
+                }
+                let mut v = Vec::new();
+                if mods.alt {
+                    v.push(0x1B);
+                }
+                let mut buf = [0u8; 4];
+                v.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                return Some(v);
+            }
+            TermKey::Enter => {
+                if mods.alt {
+                    b"\x1b\r".to_vec()
+                } else {
+                    b"\r".to_vec()
+                }
+            }
+            TermKey::Tab => {
+                if mods.shift {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    b"\t".to_vec()
+                }
+            }
+            TermKey::BackTab => b"\x1b[Z".to_vec(),
+            TermKey::Backspace => {
+                if mods.alt {
+                    b"\x1b\x7f".to_vec()
+                } else if mods.ctrl {
+                    b"\x08".to_vec()
+                } else {
+                    b"\x7f".to_vec()
+                }
+            }
+            TermKey::Escape => b"\x1b".to_vec(),
+            TermKey::Up => csi_cursor_key(b'A', mod_param, app_cursor),
+            TermKey::Down => csi_cursor_key(b'B', mod_param, app_cursor),
+            TermKey::Right => csi_cursor_key(b'C', mod_param, app_cursor),
+            TermKey::Left => csi_cursor_key(b'D', mod_param, app_cursor),
+            TermKey::Home => csi_cursor_key(b'H', mod_param, app_cursor),
+            TermKey::End => csi_cursor_key(b'F', mod_param, app_cursor),
+            TermKey::Insert => csi_tilde_key(2, mod_param),
+            TermKey::Delete => csi_tilde_key(3, mod_param),
+            TermKey::PageUp => csi_tilde_key(5, mod_param),
+            TermKey::PageDown => csi_tilde_key(6, mod_param),
+            TermKey::F(n) => match n {
+                1 => csi_ss3_or_mod(b'P', mod_param),
+                2 => csi_ss3_or_mod(b'Q', mod_param),
+                3 => csi_ss3_or_mod(b'R', mod_param),
+                4 => csi_ss3_or_mod(b'S', mod_param),
+                5 => csi_tilde_key(15, mod_param),
+                6 => csi_tilde_key(17, mod_param),
+                7 => csi_tilde_key(18, mod_param),
+                8 => csi_tilde_key(19, mod_param),
+                9 => csi_tilde_key(20, mod_param),
+                10 => csi_tilde_key(21, mod_param),
+                11 => csi_tilde_key(23, mod_param),
+                12 => csi_tilde_key(24, mod_param),
+                _ => return None,
+            },
+        };
+        Some(seq)
+    }
+
+    pub fn word_at(&self, col: usize, row: usize) -> Option<(usize, usize)> {
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let line = Line(row as i32 - display_offset);
+        let cols = self.term.columns();
+        if col >= cols {
+            return None;
+        }
+        let is_word_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | ':');
+        let center = grid[line][Column(col)].c;
+        if !is_word_char(center) {
+            return Some((col, col));
+        }
+        let mut start = col;
+        while start > 0 && is_word_char(grid[line][Column(start - 1)].c) {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < cols && is_word_char(grid[line][Column(end + 1)].c) {
+            end += 1;
+        }
+        Some((start, end))
+    }
+
+    pub fn select_word(&mut self, col: usize, row: usize) {
+        let point = self.viewport_to_grid_point(col, row);
+        self.term.selection = Some(Selection::new(SelectionType::Semantic, point, Side::Left));
+        self.dirty = true;
+    }
+
+    pub fn select_line(&mut self, col: usize, row: usize) {
+        let point = self.viewport_to_grid_point(col, row);
+        self.term.selection = Some(Selection::new(SelectionType::Lines, point, Side::Left));
+        self.dirty = true;
+    }
+
+    pub fn hyperlink_at(&self, col: usize, row: usize) -> Option<String> {
+        let point = self.viewport_to_grid_point(col, row);
+        let cols = self.term.columns();
+        if col >= cols {
+            return None;
+        }
+        let cell = &self.term.grid()[point];
+        if let Some(h) = cell.hyperlink() {
+            return Some(h.uri().to_string());
+        }
+        // Fallback: detect plain HTTP(S) URL under cursor on the same row
+        let row_ref = &self.term.grid()[point.line];
+        let mut text = String::with_capacity(cols);
+        let mut col_bytes = Vec::with_capacity(cols);
+        for c in 0..cols {
+            col_bytes.push(text.len());
+            text.push(row_ref[Column(c)].c);
+        }
+        let target_byte = col_bytes.get(col).copied()?;
+        let re = regex::Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).ok()?;
+        for m in re.find_iter(&text) {
+            if target_byte >= m.start() && target_byte < m.end() {
+                return Some(m.as_str().to_string());
+            }
+        }
+        None
+    }
+
+    fn viewport_to_grid_point(&self, col: usize, row: usize) -> Point {
+        let cols = self.term.columns().saturating_sub(1);
+        let rows = self.term.screen_lines().saturating_sub(1);
+        let c = Column(col.min(cols));
+        let r = row.min(rows);
+        let display_offset = self.term.grid().display_offset();
+        alacritty_terminal::term::viewport_to_point(display_offset, Point::new(r, c))
+    }
+
+    pub fn active_prompt_lines(&self) -> Vec<(i32, Option<i32>)> {
+        self.zones
+            .zones
+            .iter()
+            .map(|z| (z.prompt_line, z.exit_code))
+            .collect()
+    }
+
+    pub fn topmost_and_bottommost(&self) -> (i32, i32) {
+        (
+            self.term.topmost_line().0,
+            self.term.bottommost_line().0,
+        )
+    }
+}
+
+fn csi_cursor_key(final_byte: u8, mod_param: u8, app_cursor: bool) -> Vec<u8> {
+    if mod_param == 1 {
+        if app_cursor {
+            vec![0x1B, b'O', final_byte]
+        } else {
+            vec![0x1B, b'[', final_byte]
+        }
+    } else {
+        format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
+    }
+}
+
+fn csi_ss3_or_mod(final_byte: u8, mod_param: u8) -> Vec<u8> {
+    if mod_param == 1 {
+        vec![0x1B, b'O', final_byte]
+    } else {
+        format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
+    }
+}
+
+fn csi_tilde_key(code: u8, mod_param: u8) -> Vec<u8> {
+    if mod_param == 1 {
+        format!("\x1b[{code}~").into_bytes()
+    } else {
+        format!("\x1b[{code};{mod_param}~").into_bytes()
+    }
+}
+
+fn resolve_cell_colors(
+    cell: &alacritty_terminal::term::cell::Cell,
+    theme: &ThemePalette,
+    term_colors: &alacritty_terminal::term::color::Colors,
+) -> ([u8; 3], [u8; 3], bool) {
+    let fg = resolve_color(cell.fg, theme, term_colors, true);
+    let default_bg = matches!(cell.bg, Color::Named(NamedColor::Background));
+    let bg = resolve_color(cell.bg, theme, term_colors, false);
+    (fg, bg, default_bg)
+}
+
+fn resolve_color(
+    color: Color,
+    theme: &ThemePalette,
+    term_colors: &alacritty_terminal::term::color::Colors,
+    is_fg: bool,
+) -> [u8; 3] {
+    match color {
+        Color::Spec(Rgb { r, g, b }) => [r, g, b],
+        Color::Indexed(idx) => {
+            if let Some(Rgb { r, g, b }) = term_colors[idx as usize] {
+                return [r, g, b];
+            }
+            indexed_256_color(idx, theme)
+        }
+        Color::Named(named) => {
+            if let Some(Rgb { r, g, b }) = term_colors[named] {
+                return [r, g, b];
+            }
+            match named {
+                NamedColor::Foreground | NamedColor::BrightForeground => {
+                    [theme.fg.r, theme.fg.g, theme.fg.b]
+                }
+                NamedColor::Background => [theme.bg.r, theme.bg.g, theme.bg.b],
+                NamedColor::Cursor => [theme.cursor.r, theme.cursor.g, theme.cursor.b],
+                NamedColor::Black => rgb_arr(theme.ansi.colors[0]),
+                NamedColor::Red => rgb_arr(theme.ansi.colors[1]),
+                NamedColor::Green => rgb_arr(theme.ansi.colors[2]),
+                NamedColor::Yellow => rgb_arr(theme.ansi.colors[3]),
+                NamedColor::Blue => rgb_arr(theme.ansi.colors[4]),
+                NamedColor::Magenta => rgb_arr(theme.ansi.colors[5]),
+                NamedColor::Cyan => rgb_arr(theme.ansi.colors[6]),
+                NamedColor::White => rgb_arr(theme.ansi.colors[7]),
+                NamedColor::BrightBlack => rgb_arr(theme.ansi.colors[8]),
+                NamedColor::BrightRed => rgb_arr(theme.ansi.colors[9]),
+                NamedColor::BrightGreen => rgb_arr(theme.ansi.colors[10]),
+                NamedColor::BrightYellow => rgb_arr(theme.ansi.colors[11]),
+                NamedColor::BrightBlue => rgb_arr(theme.ansi.colors[12]),
+                NamedColor::BrightMagenta => rgb_arr(theme.ansi.colors[13]),
+                NamedColor::BrightCyan => rgb_arr(theme.ansi.colors[14]),
+                NamedColor::BrightWhite => rgb_arr(theme.ansi.colors[15]),
+                NamedColor::DimBlack => dim_arr(theme.ansi.colors[0]),
+                NamedColor::DimRed => dim_arr(theme.ansi.colors[1]),
+                NamedColor::DimGreen => dim_arr(theme.ansi.colors[2]),
+                NamedColor::DimYellow => dim_arr(theme.ansi.colors[3]),
+                NamedColor::DimBlue => dim_arr(theme.ansi.colors[4]),
+                NamedColor::DimMagenta => dim_arr(theme.ansi.colors[5]),
+                NamedColor::DimCyan => dim_arr(theme.ansi.colors[6]),
+                NamedColor::DimWhite | NamedColor::DimForeground => {
+                    if is_fg {
+                        dim_arr(theme.fg)
+                    } else {
+                        rgb_arr(theme.bg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rgb_arr(c: zenterm_config::RgbColor) -> [u8; 3] {
+    [c.r, c.g, c.b]
+}
+
+fn dim_arr(c: zenterm_config::RgbColor) -> [u8; 3] {
+    [
+        (c.r as f32 * 0.68) as u8,
+        (c.g as f32 * 0.68) as u8,
+        (c.b as f32 * 0.68) as u8,
+    ]
+}
+
+fn indexed_256_color(idx: u8, theme: &ThemePalette) -> [u8; 3] {
+    if idx < 16 {
+        return rgb_arr(theme.ansi.colors[idx as usize]);
+    }
+    if idx < 232 {
+        let i = idx - 16;
+        let r = i / 36;
+        let g = (i / 6) % 6;
+        let b = i % 6;
+        let step = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+        return [step(r), step(g), step(b)];
+    }
+    let gray = 8 + (idx - 232) * 10;
+    [gray, gray, gray]
+}
+
+fn generate_hint_labels(count: usize) -> Vec<String> {
+    const ALPHABET: &[u8] = b"asdfghjklqwertyuiopzxcvbnm";
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut labels = Vec::with_capacity(count);
+    if count <= ALPHABET.len() {
+        for &c in &ALPHABET[..count] {
+            labels.push((c as char).to_string());
+        }
+        return labels;
+    }
+    for &c1 in ALPHABET {
+        for &c2 in ALPHABET {
+            labels.push(format!("{}{}", c1 as char, c2 as char));
+            if labels.len() >= count {
+                return labels;
+            }
+        }
+    }
+    labels
+}
+
+// Keep Boundary used to suppress dead-code lint if needed
+const _: fn(Boundary) = |_| {};
+const _: fn(Direction) = |_| {};

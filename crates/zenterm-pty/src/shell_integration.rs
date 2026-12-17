@@ -1,0 +1,155 @@
+use crate::pty::PtySpawnConfig;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const BASH_INTEGRATION: &str = r#"# zenterm bash integration
+if [ -f /etc/profile ]; then . /etc/profile; fi
+if [ -f "$HOME/.bash_profile" ]; then
+  . "$HOME/.bash_profile"
+elif [ -f "$HOME/.bash_login" ]; then
+  . "$HOME/.bash_login"
+elif [ -f "$HOME/.profile" ]; then
+  . "$HOME/.profile"
+fi
+if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+
+if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
+  ZENTERM_SHELL_INTEGRATION_LOADED=1
+  __zenterm_in_cmd=0
+
+  __zenterm_osc7() {
+    local p="$PWD"
+    printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "$p"
+  }
+
+  __zenterm_preexec() {
+    [ "$__zenterm_in_cmd" -eq 1 ] && return
+    case "$BASH_COMMAND" in
+      __zenterm_precmd*) return ;;
+    esac
+    __zenterm_in_cmd=1
+    printf '\e]133;C\a'
+  }
+
+  __zenterm_precmd() {
+    local ec=$?
+    if [ "$__zenterm_in_cmd" -eq 1 ]; then
+      printf '\e]133;D;%s\a' "$ec"
+      __zenterm_in_cmd=0
+    fi
+    __zenterm_osc7
+    printf '\e]133;A\a'
+  }
+
+  if [[ "${PROMPT_COMMAND:-}" != *"__zenterm_precmd"* ]]; then
+    if [ -n "${PROMPT_COMMAND:-}" ]; then
+      PROMPT_COMMAND="__zenterm_precmd;${PROMPT_COMMAND}"
+    else
+      PROMPT_COMMAND="__zenterm_precmd"
+    fi
+  fi
+  trap '__zenterm_preexec' DEBUG
+fi
+"#;
+
+const ZSH_INTEGRATION: &str = r#"# zenterm zsh integration
+if [ -n "${ZENTERM_ORIG_ZDOTDIR:-}" ] && [ -f "$ZENTERM_ORIG_ZDOTDIR/.zshrc" ]; then
+  ZDOTDIR="$ZENTERM_ORIG_ZDOTDIR"
+  . "$ZDOTDIR/.zshrc"
+elif [ -f "$HOME/.zshrc" ]; then
+  ZDOTDIR="$HOME"
+  . "$HOME/.zshrc"
+fi
+
+if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
+  ZENTERM_SHELL_INTEGRATION_LOADED=1
+  __zenterm_in_cmd=0
+
+  __zenterm_preexec() {
+    __zenterm_in_cmd=1
+    printf '\e]133;C\a'
+  }
+
+  __zenterm_precmd() {
+    local ec=$?
+    if [ "$__zenterm_in_cmd" -eq 1 ]; then
+      printf '\e]133;D;%s\a' "$ec"
+      __zenterm_in_cmd=0
+    fi
+    printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD"
+    printf '\e]133;A\a'
+  }
+
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __zenterm_precmd
+  add-zsh-hook preexec __zenterm_preexec
+fi
+"#;
+
+const FISH_INTEGRATION: &str = r#"# zenterm fish integration
+if status is-interactive; and not set -q ZENTERM_SHELL_INTEGRATION_LOADED
+  set -g ZENTERM_SHELL_INTEGRATION_LOADED 1
+  function __zenterm_preexec --on-event fish_preexec
+    printf '\e]133;C\a'
+  end
+  function __zenterm_prompt --on-event fish_prompt
+    set -l ec $status
+    printf '\e]133;D;%s\a' $ec
+    printf '\e]7;file://%s%s\a' (hostname) "$PWD"
+    printf '\e]133;A\a'
+  end
+end
+"#;
+
+pub fn integration_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("zenterm").join("shell-integration")
+}
+
+pub fn ensure_integration_scripts() -> std::io::Result<PathBuf> {
+    let dir = integration_dir();
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    fs::write(dir.join("bash.rc"), BASH_INTEGRATION)?;
+    fs::write(dir.join(".zshrc"), ZSH_INTEGRATION)?;
+    fs::write(dir.join("init.fish"), FISH_INTEGRATION)?;
+    Ok(dir)
+}
+
+pub fn apply_shell_integration(cfg: &mut PtySpawnConfig) {
+    if !cfg.args.is_empty() {
+        // Explicit command invocation (e.g. `docker exec` or `-e`): do not wrap.
+        return;
+    }
+    let Ok(dir) = ensure_integration_scripts() else {
+        return;
+    };
+    let name = Path::new(&cfg.program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    match name {
+        "bash" => {
+            cfg.args.push("--rcfile".to_string());
+            cfg.args.push(dir.join("bash.rc").to_string_lossy().into_owned());
+        }
+        "zsh" => {
+            if let Ok(orig) = std::env::var("ZDOTDIR") {
+                cfg.env.insert("ZENTERM_ORIG_ZDOTDIR".to_string(), orig);
+            }
+            cfg.env
+                .insert("ZDOTDIR".to_string(), dir.to_string_lossy().into_owned());
+        }
+        "fish" => {
+            let fish_init = dir.join("init.fish");
+            cfg.args.push("-C".to_string());
+            cfg.args
+                .push(format!("source '{}'", fish_init.to_string_lossy()));
+        }
+        _ => {}
+    }
+}

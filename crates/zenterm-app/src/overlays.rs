@@ -1,0 +1,1448 @@
+use crate::pane::ZenPane;
+use gtk4::glib;
+use gtk4::prelude::*;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use zenterm_pty::{attach_args, list_containers, ContainerEngine, ContainerInfo, ContainerListError};
+use zenterm_vt::{PasteFlag, PasteSafetyReport, QuickSelectMatch, SearchQuery, TerminalSession};
+
+// ============================================================================
+// Command Palette (Ctrl+Shift+P)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct PaletteItem {
+    pub category: &'static str,
+    pub prefix: char,
+    pub label: String,
+    pub secondary: String,
+    pub shortcut: &'static str,
+    pub action: Rc<dyn Fn()>,
+}
+
+#[derive(Clone)]
+pub struct CommandPalette {
+    pub scrim: gtk4::Box,
+    sheet: gtk4::Box,
+    entry: gtk4::Entry,
+    mode_chip: gtk4::Label,
+    list_box: gtk4::Box,
+    items: Rc<RefCell<Vec<PaletteItem>>>,
+    filtered: Rc<RefCell<Vec<(PaletteItem, Vec<u32>)>>>,
+    selected_idx: Rc<RefCell<usize>>,
+    last_pointer: Rc<RefCell<(f64, f64)>>,
+    on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+}
+
+impl CommandPalette {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        scrim.add_css_class("zen-scrim");
+        scrim.set_hexpand(true);
+        scrim.set_vexpand(true);
+        scrim.set_visible(false);
+
+        let sheet = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        sheet.add_css_class("zen-sheet");
+        sheet.set_halign(gtk4::Align::Center);
+        sheet.set_valign(gtk4::Align::Start);
+        sheet.set_margin_top(76);
+        sheet.set_size_request(560, -1);
+
+        let input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        input_row.add_css_class("zen-palette-input-row");
+        let icon = gtk4::Image::from_icon_name("system-search-symbolic");
+        icon.set_opacity(0.6);
+
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("zen-palette-input");
+        entry.set_has_frame(false);
+        entry.set_hexpand(true);
+        entry.set_placeholder_text(Some("Search commands (>), tabs (@), containers (#)…"));
+
+        let mode_chip = gtk4::Label::new(None);
+        mode_chip.add_css_class("zen-keycap");
+        mode_chip.set_visible(false);
+
+        let esc_cap = gtk4::Label::new(Some("Esc"));
+        esc_cap.add_css_class("zen-keycap");
+
+        input_row.append(&icon);
+        input_row.append(&entry);
+        input_row.append(&mode_chip);
+        input_row.append(&esc_cap);
+
+        let scroller = gtk4::ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_max_content_height(336);
+        scroller.set_propagate_natural_height(true);
+
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        list_box.set_margin_top(4);
+        list_box.set_margin_bottom(4);
+        scroller.set_child(Some(&list_box));
+
+        let footer = gtk4::Label::new(Some("↑↓ navigate  ·  ↵ run  ·  esc close"));
+        footer.add_css_class("zen-palette-footer");
+        footer.set_xalign(0.0);
+
+        sheet.append(&input_row);
+        sheet.append(&scroller);
+        sheet.append(&footer);
+
+        let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+        holder.append(&sheet);
+        scrim.append(&holder);
+
+        overlay.add_overlay(&scrim);
+
+        let pal = Self {
+            scrim,
+            sheet,
+            entry,
+            mode_chip,
+            list_box,
+            items: Rc::new(RefCell::new(Vec::new())),
+            filtered: Rc::new(RefCell::new(Vec::new())),
+            selected_idx: Rc::new(RefCell::new(0)),
+            last_pointer: Rc::new(RefCell::new((-1.0, -1.0))),
+            on_close: Rc::new(RefCell::new(None)),
+        };
+
+        pal.wire_events();
+        pal
+    }
+
+    pub fn set_on_close<F: Fn() + 'static>(&self, cb: F) {
+        *self.on_close.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn open(&self, items: Vec<PaletteItem>, window_width: i32) {
+        let w = ((window_width as f64) * 0.6).clamp(480.0, 680.0).round() as i32;
+        self.sheet.set_size_request(w, -1);
+        *self.items.borrow_mut() = items;
+        *self.selected_idx.borrow_mut() = 0;
+        self.entry.set_text("");
+        self.refilter();
+        self.scrim.set_visible(true);
+        self.entry.grab_focus();
+    }
+
+    pub fn close(&self) {
+        if !self.scrim.is_visible() {
+            return;
+        }
+        self.scrim.set_visible(false);
+        if let Some(cb) = &*self.on_close.borrow() {
+            cb();
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.scrim.is_visible()
+    }
+
+    fn wire_events(&self) {
+        let pal = self.clone();
+        self.entry.connect_changed(move |_| {
+            *pal.selected_idx.borrow_mut() = 0;
+            pal.refilter();
+        });
+
+        let pal = self.clone();
+        self.entry.connect_activate(move |_| {
+            pal.activate_selected();
+        });
+
+        let key = gtk4::EventControllerKey::new();
+        let pal = self.clone();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            let count = pal.filtered.borrow().len();
+            match keyval {
+                gtk4::gdk::Key::Escape => {
+                    pal.close();
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Down => {
+                    if count > 0 {
+                        let mut idx = pal.selected_idx.borrow_mut();
+                        *idx = (*idx + 1) % count;
+                        drop(idx);
+                        pal.update_selection_classes();
+                    }
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Up => {
+                    if count > 0 {
+                        let mut idx = pal.selected_idx.borrow_mut();
+                        *idx = if *idx == 0 { count - 1 } else { *idx - 1 };
+                        drop(idx);
+                        pal.update_selection_classes();
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        self.entry.add_controller(key);
+
+        // Clicking scrim outside sheet closes palette
+        let click = gtk4::GestureClick::new();
+        let pal = self.clone();
+        let sheet_weak = self.sheet.downgrade();
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(s) = sheet_weak.upgrade() {
+                if let Some(bounds) = s.compute_bounds(&pal.scrim) {
+                    if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
+                        pal.close();
+                    }
+                }
+            }
+        });
+        self.scrim.add_controller(click);
+    }
+
+    fn activate_selected(&self) {
+        let idx = *self.selected_idx.borrow();
+        let action = self
+            .filtered
+            .borrow()
+            .get(idx)
+            .map(|(it, _)| Rc::clone(&it.action));
+        self.close();
+        if let Some(act) = action {
+            act();
+        }
+    }
+
+    fn refilter(&self) {
+        let raw = self.entry.text().to_string();
+        let trimmed = raw.trim_start();
+        let (prefix_filter, query) = if let Some(rest) = trimmed.strip_prefix('>') {
+            self.mode_chip.set_text("Commands");
+            self.mode_chip.set_visible(true);
+            (Some('>'), rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('@') {
+            self.mode_chip.set_text("Tabs");
+            self.mode_chip.set_visible(true);
+            (Some('@'), rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix('#') {
+            self.mode_chip.set_text("Containers");
+            self.mode_chip.set_visible(true);
+            (Some('#'), rest.trim())
+        } else {
+            self.mode_chip.set_visible(false);
+            (None, trimmed)
+        };
+
+        let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+        let pat = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        let mut results: Vec<(u32, PaletteItem, Vec<u32>)> = Vec::new();
+        let mut buf = Vec::new();
+
+        for item in self.items.borrow().iter() {
+            if let Some(pf) = prefix_filter {
+                if item.prefix != pf {
+                    continue;
+                }
+            }
+            if query.is_empty() {
+                results.push((100, item.clone(), Vec::new()));
+            } else {
+                buf.clear();
+                let mut indices = Vec::new();
+                let hay = Utf32Str::new(&item.label, &mut buf);
+                if let Some(score) = pat.indices(hay, &mut matcher, &mut indices) {
+                    results.push((score, item.clone(), indices));
+                }
+            }
+        }
+
+        if !query.is_empty() {
+            results.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+        results.truncate(30);
+
+        let list: Vec<(PaletteItem, Vec<u32>)> = results
+            .into_iter()
+            .map(|(_, it, idxs)| (it, idxs))
+            .collect();
+        *self.filtered.borrow_mut() = list;
+        self.rebuild_rows();
+    }
+
+    fn rebuild_rows(&self) {
+        while let Some(c) = self.list_box.first_child() {
+            self.list_box.remove(&c);
+        }
+
+        let filtered = self.filtered.borrow();
+        let sel = (*self.selected_idx.borrow()).min(filtered.len().saturating_sub(1));
+        *self.selected_idx.borrow_mut() = sel;
+
+        for (idx, (item, match_idxs)) in filtered.iter().enumerate() {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.add_css_class("zen-palette-row");
+            if idx == sel {
+                row.add_css_class("selected");
+            }
+
+            let cat_lbl = gtk4::Label::new(Some(item.category));
+            cat_lbl.add_css_class("zen-palette-sub");
+            cat_lbl.set_width_request(76);
+            cat_lbl.set_xalign(0.0);
+
+            let title_lbl = gtk4::Label::new(None);
+            title_lbl.add_css_class("zen-palette-title");
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_hexpand(true);
+            title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            title_lbl.set_markup(&highlight_markup(&item.label, match_idxs));
+
+            row.append(&cat_lbl);
+            row.append(&title_lbl);
+
+            if !item.secondary.is_empty() {
+                let sec = gtk4::Label::new(Some(&item.secondary));
+                sec.add_css_class("zen-palette-sub");
+                sec.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                row.append(&sec);
+            }
+
+            if !item.shortcut.is_empty() {
+                let cap = gtk4::Label::new(Some(item.shortcut));
+                cap.add_css_class("zen-keycap");
+                row.append(&cap);
+            }
+
+            // Mouse hover selects only on actual pointer movement
+            let motion = gtk4::EventControllerMotion::new();
+            let pal = self.clone();
+            motion.connect_motion(move |_, x, y| {
+                let prev = *pal.last_pointer.borrow();
+                if (prev.0 - x).abs() > 1.0 || (prev.1 - y).abs() > 1.0 {
+                    *pal.last_pointer.borrow_mut() = (x, y);
+                    *pal.selected_idx.borrow_mut() = idx;
+                    pal.update_selection_classes();
+                }
+            });
+            row.add_controller(motion);
+
+            let click = gtk4::GestureClick::new();
+            let pal = self.clone();
+            click.connect_pressed(move |_, _, _, _| {
+                *pal.selected_idx.borrow_mut() = idx;
+                pal.activate_selected();
+            });
+            row.add_controller(click);
+
+            self.list_box.append(&row);
+        }
+    }
+
+    fn update_selection_classes(&self) {
+        let sel = *self.selected_idx.borrow();
+        let mut child = self.list_box.first_child();
+        let mut i = 0;
+        while let Some(w) = child {
+            if i == sel {
+                w.add_css_class("selected");
+            } else {
+                w.remove_css_class("selected");
+            }
+            child = w.next_sibling();
+            i += 1;
+        }
+    }
+}
+
+// ============================================================================
+// Docker / Podman Container Picker (Ctrl+Shift+D or right-click +)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineFilter {
+    All,
+    Docker,
+    Podman,
+}
+
+#[derive(Clone)]
+pub struct DockerPicker {
+    pub scrim: gtk4::Box,
+    sheet: gtk4::Box,
+    entry: gtk4::Entry,
+    list_box: gtk4::Box,
+    pill_all: gtk4::Button,
+    pill_docker: gtk4::Button,
+    pill_podman: gtk4::Button,
+    filter: Rc<RefCell<EngineFilter>>,
+    containers: Rc<RefCell<Vec<ContainerInfo>>>,
+    filtered: Rc<RefCell<Vec<ContainerInfo>>>,
+    selected_idx: Rc<RefCell<usize>>,
+    error_msg: Rc<RefCell<Option<String>>>,
+    on_attach: Rc<RefCell<Option<Box<dyn Fn(ContainerInfo, bool, bool)>>>>,
+    on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+}
+
+impl DockerPicker {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        scrim.add_css_class("zen-scrim");
+        scrim.set_hexpand(true);
+        scrim.set_vexpand(true);
+        scrim.set_visible(false);
+
+        let sheet = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        sheet.add_css_class("zen-sheet");
+        sheet.set_halign(gtk4::Align::Center);
+        sheet.set_valign(gtk4::Align::Start);
+        sheet.set_margin_top(76);
+        sheet.set_size_request(560, -1);
+
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        header.add_css_class("zen-palette-input-row");
+
+        let icon = gtk4::Label::new(Some("\u{f0868}"));
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("zen-palette-input");
+        entry.set_has_frame(false);
+        entry.set_hexpand(true);
+        entry.set_placeholder_text(Some("Filter Docker & Podman containers…"));
+
+        let pill_all = gtk4::Button::with_label("All");
+        pill_all.add_css_class("zen-picker-pill");
+        pill_all.add_css_class("active");
+        pill_all.add_css_class("flat");
+
+        let pill_docker = gtk4::Button::with_label("Docker");
+        pill_docker.add_css_class("zen-picker-pill");
+        pill_docker.add_css_class("flat");
+
+        let pill_podman = gtk4::Button::with_label("Podman");
+        pill_podman.add_css_class("zen-picker-pill");
+        pill_podman.add_css_class("flat");
+
+        header.append(&icon);
+        header.append(&entry);
+        header.append(&pill_all);
+        header.append(&pill_docker);
+        header.append(&pill_podman);
+
+        let scroller = gtk4::ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_max_content_height(340);
+        scroller.set_propagate_natural_height(true);
+
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        list_box.set_margin_top(6);
+        list_box.set_margin_bottom(6);
+        scroller.set_child(Some(&list_box));
+
+        let footer = gtk4::Label::new(Some("↵ open in tab  ·  ⇧↵ open in split  ·  ⌃↵ as root  ·  ⇥ engine"));
+        footer.add_css_class("zen-palette-footer");
+        footer.set_xalign(0.0);
+
+        sheet.append(&header);
+        sheet.append(&scroller);
+        sheet.append(&footer);
+
+        let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+        holder.append(&sheet);
+        scrim.append(&holder);
+        overlay.add_overlay(&scrim);
+
+        let dp = Self {
+            scrim,
+            sheet,
+            entry,
+            list_box,
+            pill_all,
+            pill_docker,
+            pill_podman,
+            filter: Rc::new(RefCell::new(EngineFilter::All)),
+            containers: Rc::new(RefCell::new(Vec::new())),
+            filtered: Rc::new(RefCell::new(Vec::new())),
+            selected_idx: Rc::new(RefCell::new(0)),
+            error_msg: Rc::new(RefCell::new(None)),
+            on_attach: Rc::new(RefCell::new(None)),
+            on_close: Rc::new(RefCell::new(None)),
+        };
+
+        dp.wire_events();
+        dp
+    }
+
+    pub fn set_callbacks<A, C>(&self, on_attach: A, on_close: C)
+    where
+        A: Fn(ContainerInfo, bool, bool) + 'static,
+        C: Fn() + 'static,
+    {
+        *self.on_attach.borrow_mut() = Some(Box::new(on_attach));
+        *self.on_close.borrow_mut() = Some(Box::new(on_close));
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.scrim.is_visible()
+    }
+
+    pub fn open(&self) {
+        self.entry.set_text("");
+        *self.selected_idx.borrow_mut() = 0;
+        *self.error_msg.borrow_mut() = None;
+        self.containers.borrow_mut().clear();
+        self.filtered.borrow_mut().clear();
+        self.show_loading_placeholder();
+        self.scrim.set_visible(true);
+        self.entry.grab_focus();
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(list_containers());
+        });
+
+        let dp = self.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            if !dp.is_open() {
+                return glib::ControlFlow::Break;
+            }
+            if let Ok((items, errs)) = rx.try_recv() {
+                *dp.containers.borrow_mut() = items;
+                let err_str = errs.into_iter().next().map(|(eng, e)| match e {
+                    ContainerListError::PermissionDenied(m) => {
+                        format!("{} permission denied: {m}", eng.cli_name())
+                    }
+                    ContainerListError::CommandFailed(m) => {
+                        format!("{} failed: {m}", eng.cli_name())
+                    }
+                    ContainerListError::NotInstalled => String::new(),
+                });
+                *dp.error_msg.borrow_mut() = err_str.filter(|s| !s.is_empty());
+                dp.refilter();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pub fn close(&self) {
+        if !self.scrim.is_visible() {
+            return;
+        }
+        self.scrim.set_visible(false);
+        if let Some(cb) = &*self.on_close.borrow() {
+            cb();
+        }
+    }
+
+    fn show_loading_placeholder(&self) {
+        while let Some(c) = self.list_box.first_child() {
+            self.list_box.remove(&c);
+        }
+        let lbl = gtk4::Label::new(Some("Scanning Docker / Podman containers…"));
+        lbl.add_css_class("zen-palette-sub");
+        lbl.set_margin_top(16);
+        lbl.set_margin_bottom(16);
+        self.list_box.append(&lbl);
+    }
+
+    fn set_filter(&self, f: EngineFilter) {
+        *self.filter.borrow_mut() = f;
+        for (b, target) in [
+            (&self.pill_all, EngineFilter::All),
+            (&self.pill_docker, EngineFilter::Docker),
+            (&self.pill_podman, EngineFilter::Podman),
+        ] {
+            if f == target {
+                b.add_css_class("active");
+            } else {
+                b.remove_css_class("active");
+            }
+        }
+        *self.selected_idx.borrow_mut() = 0;
+        self.refilter();
+    }
+
+    fn wire_events(&self) {
+        let dp = self.clone();
+        self.pill_all.connect_clicked(move |_| dp.set_filter(EngineFilter::All));
+        let dp = self.clone();
+        self.pill_docker.connect_clicked(move |_| dp.set_filter(EngineFilter::Docker));
+        let dp = self.clone();
+        self.pill_podman.connect_clicked(move |_| dp.set_filter(EngineFilter::Podman));
+
+        let dp = self.clone();
+        self.entry.connect_changed(move |_| {
+            *dp.selected_idx.borrow_mut() = 0;
+            dp.refilter();
+        });
+
+        let key = gtk4::EventControllerKey::new();
+        let dp = self.clone();
+        key.connect_key_pressed(move |_, keyval, _, state| {
+            let count = dp.filtered.borrow().len();
+            match keyval {
+                gtk4::gdk::Key::Escape => {
+                    dp.close();
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Tab => {
+                    let next = match *dp.filter.borrow() {
+                        EngineFilter::All => EngineFilter::Docker,
+                        EngineFilter::Docker => EngineFilter::Podman,
+                        EngineFilter::Podman => EngineFilter::All,
+                    };
+                    dp.set_filter(next);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Down => {
+                    if count > 0 {
+                        let mut i = dp.selected_idx.borrow_mut();
+                        *i = (*i + 1) % count;
+                        drop(i);
+                        dp.update_selection();
+                    }
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Up => {
+                    if count > 0 {
+                        let mut i = dp.selected_idx.borrow_mut();
+                        *i = if *i == 0 { count - 1 } else { *i - 1 };
+                        drop(i);
+                        dp.update_selection();
+                    }
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+                    let as_split = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                    let as_root = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                    dp.activate_selected(as_split, as_root);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        self.entry.add_controller(key);
+
+        let click = gtk4::GestureClick::new();
+        let dp = self.clone();
+        let sheet_weak = self.sheet.downgrade();
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(s) = sheet_weak.upgrade() {
+                if let Some(bounds) = s.compute_bounds(&dp.scrim) {
+                    if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
+                        dp.close();
+                    }
+                }
+            }
+        });
+        self.scrim.add_controller(click);
+    }
+
+    fn activate_selected(&self, as_split: bool, as_root: bool) {
+        let idx = *self.selected_idx.borrow();
+        let item = self.filtered.borrow().get(idx).cloned();
+        if let Some(c) = item {
+            self.close();
+            if let Some(cb) = &*self.on_attach.borrow() {
+                cb(c, as_split, as_root);
+            }
+        }
+    }
+
+    fn refilter(&self) {
+        let q = self.entry.text().to_string().to_ascii_lowercase();
+        let f = *self.filter.borrow();
+        let items: Vec<ContainerInfo> = self
+            .containers
+            .borrow()
+            .iter()
+            .filter(|c| match f {
+                EngineFilter::All => true,
+                EngineFilter::Docker => c.engine == ContainerEngine::Docker,
+                EngineFilter::Podman => c.engine == ContainerEngine::Podman,
+            })
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&q)
+                    || c.image.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        *self.filtered.borrow_mut() = items;
+        self.rebuild_rows();
+    }
+
+    fn rebuild_rows(&self) {
+        while let Some(c) = self.list_box.first_child() {
+            self.list_box.remove(&c);
+        }
+
+        if let Some(err) = self.error_msg.borrow().as_ref() {
+            let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+            err_box.set_margin_start(14);
+            err_box.set_margin_end(14);
+            err_box.set_margin_top(8);
+            err_box.set_margin_bottom(8);
+            let lbl = gtk4::Label::new(Some(err));
+            lbl.add_css_class("zen-hover-err");
+            lbl.set_wrap(true);
+            lbl.set_xalign(0.0);
+            err_box.append(&lbl);
+
+            if err.to_ascii_lowercase().contains("permission") {
+                let fix = gtk4::Button::with_label("Copy fix: sudo usermod -aG docker $USER");
+                fix.add_css_class("zen-keycap");
+                fix.connect_clicked(|_| {
+                    if let Some(d) = gtk4::gdk::Display::default() {
+                        d.clipboard().set_text("sudo usermod -aG docker $USER");
+                    }
+                });
+                err_box.append(&fix);
+            }
+            self.list_box.append(&err_box);
+        }
+
+        let items = self.filtered.borrow();
+        if items.is_empty() {
+            let empty = gtk4::Label::new(Some("No matching containers found"));
+            empty.add_css_class("zen-palette-sub");
+            empty.set_margin_top(16);
+            empty.set_margin_bottom(16);
+            self.list_box.append(&empty);
+            return;
+        }
+
+        let sel = (*self.selected_idx.borrow()).min(items.len().saturating_sub(1));
+        *self.selected_idx.borrow_mut() = sel;
+
+        for (idx, c) in items.iter().enumerate() {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.add_css_class("zen-palette-row");
+            if idx == sel {
+                row.add_css_class("selected");
+            }
+
+            let dot = gtk4::Label::new(Some(if c.running { "●" } else { "○" }));
+            if c.running {
+                dot.add_css_class("zen-tab-chip");
+            } else {
+                dot.add_css_class("zen-palette-sub");
+            }
+
+            let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+            text_col.set_hexpand(true);
+            let name_lbl = gtk4::Label::new(Some(&c.name));
+            name_lbl.add_css_class("zen-palette-title");
+            name_lbl.set_xalign(0.0);
+            let meta_lbl = gtk4::Label::new(Some(&format!("{} · {}", c.image, c.status)));
+            meta_lbl.add_css_class("zen-hover-mono");
+            meta_lbl.set_xalign(0.0);
+            meta_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            text_col.append(&name_lbl);
+            text_col.append(&meta_lbl);
+
+            let eng_lbl = gtk4::Label::new(Some(c.engine.cli_name()));
+            eng_lbl.add_css_class("zen-keycap");
+
+            row.append(&dot);
+            row.append(&text_col);
+            row.append(&eng_lbl);
+
+            let click = gtk4::GestureClick::new();
+            let dp = self.clone();
+            click.connect_pressed(move |g, _, _, _| {
+                let mods = g.current_event_state();
+                *dp.selected_idx.borrow_mut() = idx;
+                dp.activate_selected(
+                    mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK),
+                    mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK),
+                );
+            });
+            row.add_controller(click);
+
+            self.list_box.append(&row);
+        }
+    }
+
+    fn update_selection(&self) {
+        let sel = *self.selected_idx.borrow();
+        let mut child = self.list_box.first_child();
+        let mut i = 0;
+        while let Some(w) = child {
+            if i == sel {
+                w.add_css_class("selected");
+            } else {
+                w.remove_css_class("selected");
+            }
+            child = w.next_sibling();
+            i += 1;
+        }
+    }
+}
+
+pub fn container_spawn_command(info: &ContainerInfo, as_root: bool) -> (PathBuf, Vec<String>) {
+    let (cli, args) = attach_args(info, as_root);
+    (PathBuf::from(cli), args)
+}
+
+// ============================================================================
+// Per-Pane Floating Search Pill (Ctrl+Shift+F)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct SearchPill {
+    pub container: gtk4::Box,
+    entry: gtk4::Entry,
+    counter_lbl: gtk4::Label,
+    case_btn: gtk4::Button,
+    regex_btn: gtk4::Button,
+    word_btn: gtk4::Button,
+    case_sensitive: Rc<RefCell<bool>>,
+    regex_mode: Rc<RefCell<bool>>,
+    whole_word: Rc<RefCell<bool>>,
+    target_pane: Rc<RefCell<Option<ZenPane>>>,
+    match_count: Rc<RefCell<usize>>,
+    current_idx: Rc<RefCell<usize>>,
+    on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+}
+
+impl SearchPill {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        container.add_css_class("zen-search-pill");
+        container.set_halign(gtk4::Align::End);
+        container.set_valign(gtk4::Align::Start);
+        container.set_margin_top(44);
+        container.set_margin_end(20);
+        container.set_visible(false);
+
+        let icon = gtk4::Image::from_icon_name("system-search-symbolic");
+        icon.set_opacity(0.65);
+
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("zen-search-entry");
+        entry.set_has_frame(false);
+        entry.set_placeholder_text(Some("Find in terminal…"));
+
+        let counter_lbl = gtk4::Label::new(Some("0/0"));
+        counter_lbl.add_css_class("zen-counter");
+        counter_lbl.add_css_class("zen-palette-sub");
+
+        let case_btn = gtk4::Button::with_label("Aa");
+        case_btn.add_css_class("zen-search-toggle");
+        case_btn.add_css_class("flat");
+        case_btn.set_tooltip_text(Some("Match Case"));
+
+        let regex_btn = gtk4::Button::with_label(".*");
+        regex_btn.add_css_class("zen-search-toggle");
+        regex_btn.add_css_class("flat");
+        regex_btn.set_tooltip_text(Some("Regular Expression"));
+
+        let word_btn = gtk4::Button::with_label("ab|");
+        word_btn.add_css_class("zen-search-toggle");
+        word_btn.add_css_class("flat");
+        word_btn.set_tooltip_text(Some("Whole Word"));
+
+        let prev_btn = gtk4::Button::from_icon_name("go-up-symbolic");
+        prev_btn.add_css_class("zen-search-toggle");
+        prev_btn.add_css_class("flat");
+
+        let next_btn = gtk4::Button::from_icon_name("go-down-symbolic");
+        next_btn.add_css_class("zen-search-toggle");
+        next_btn.add_css_class("flat");
+
+        let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+        close_btn.add_css_class("zen-search-toggle");
+        close_btn.add_css_class("flat");
+
+        container.append(&icon);
+        container.append(&entry);
+        container.append(&counter_lbl);
+        container.append(&case_btn);
+        container.append(&regex_btn);
+        container.append(&word_btn);
+        container.append(&prev_btn);
+        container.append(&next_btn);
+        container.append(&close_btn);
+
+        overlay.add_overlay(&container);
+
+        let sp = Self {
+            container,
+            entry,
+            counter_lbl,
+            case_btn,
+            regex_btn,
+            word_btn,
+            case_sensitive: Rc::new(RefCell::new(false)),
+            regex_mode: Rc::new(RefCell::new(false)),
+            whole_word: Rc::new(RefCell::new(false)),
+            target_pane: Rc::new(RefCell::new(None)),
+            match_count: Rc::new(RefCell::new(0)),
+            current_idx: Rc::new(RefCell::new(0)),
+            on_close: Rc::new(RefCell::new(None)),
+        };
+
+        sp.wire_events(prev_btn, next_btn, close_btn);
+        sp
+    }
+
+    pub fn set_on_close<F: Fn() + 'static>(&self, cb: F) {
+        *self.on_close.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn open_for_pane(&self, pane: ZenPane) {
+        *self.target_pane.borrow_mut() = Some(pane.clone());
+        if !self.container.is_visible() {
+            if let Some(sel) = pane.selected_text() {
+                let first_line = sel.lines().next().unwrap_or("").trim();
+                if !first_line.is_empty() && first_line.len() < 120 {
+                    self.entry.set_text(first_line);
+                }
+            }
+            self.container.set_visible(true);
+        }
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+        self.run_search(true);
+    }
+
+    pub fn close(&self) {
+        if !self.container.is_visible() {
+            return;
+        }
+        self.container.set_visible(false);
+        self.container.remove_css_class("no-results");
+        if let Some(p) = self.target_pane.borrow().as_ref() {
+            p.set_search_highlights(Vec::new(), None);
+        }
+        if let Some(cb) = &*self.on_close.borrow() {
+            cb();
+        }
+    }
+
+    fn wire_events(&self, prev_btn: gtk4::Button, next_btn: gtk4::Button, close_btn: gtk4::Button) {
+        let sp = self.clone();
+        self.entry.connect_changed(move |_| sp.run_search(true));
+
+        let sp = self.clone();
+        self.entry.connect_activate(move |_| sp.step(1));
+
+        let sp = self.clone();
+        self.case_btn.connect_clicked(move |b| {
+            let mut v = sp.case_sensitive.borrow_mut();
+            *v = !*v;
+            if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
+            drop(v);
+            sp.run_search(true);
+        });
+
+        let sp = self.clone();
+        self.regex_btn.connect_clicked(move |b| {
+            let mut v = sp.regex_mode.borrow_mut();
+            *v = !*v;
+            if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
+            drop(v);
+            sp.run_search(true);
+        });
+
+        let sp = self.clone();
+        self.word_btn.connect_clicked(move |b| {
+            let mut v = sp.whole_word.borrow_mut();
+            *v = !*v;
+            if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
+            drop(v);
+            sp.run_search(true);
+        });
+
+        let sp = self.clone();
+        prev_btn.connect_clicked(move |_| sp.step(-1));
+        let sp = self.clone();
+        next_btn.connect_clicked(move |_| sp.step(1));
+        let sp = self.clone();
+        close_btn.connect_clicked(move |_| sp.close());
+
+        let key = gtk4::EventControllerKey::new();
+        let sp = self.clone();
+        key.connect_key_pressed(move |_, keyval, _, state| {
+            if keyval == gtk4::gdk::Key::Escape {
+                sp.close();
+                return glib::Propagation::Stop;
+            }
+            if (keyval == gtk4::gdk::Key::Return || keyval == gtk4::gdk::Key::KP_Enter)
+                && state.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+            {
+                sp.step(-1);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.entry.add_controller(key);
+    }
+
+    fn run_search(&self, jump_last: bool) {
+        let Some(pane) = self.target_pane.borrow().clone() else {
+            return;
+        };
+        let pattern = self.entry.text().to_string();
+        if pattern.is_empty() {
+            self.container.remove_css_class("no-results");
+            self.counter_lbl.set_text("0/0");
+            *self.match_count.borrow_mut() = 0;
+            pane.set_search_highlights(Vec::new(), None);
+            return;
+        }
+        let q = SearchQuery {
+            pattern,
+            case_sensitive: *self.case_sensitive.borrow(),
+            regex: *self.regex_mode.borrow(),
+            whole_word: *self.whole_word.borrow(),
+        };
+        match pane.search(&q) {
+            Ok(matches) => {
+                let n = matches.len();
+                *self.match_count.borrow_mut() = n;
+                if n == 0 {
+                    self.container.add_css_class("no-results");
+                    self.counter_lbl.set_text("No results");
+                    pane.set_search_highlights(Vec::new(), None);
+                } else {
+                    self.container.remove_css_class("no-results");
+                    let idx = if jump_last {
+                        n - 1
+                    } else {
+                        (*self.current_idx.borrow()).min(n - 1)
+                    };
+                    *self.current_idx.borrow_mut() = idx;
+                    self.counter_lbl.set_text(&format!("{}/{}", idx + 1, n));
+                    pane.set_search_highlights(matches, Some(idx));
+                }
+            }
+            Err(_) => {
+                self.container.add_css_class("no-results");
+                self.counter_lbl.set_text("Invalid regex");
+            }
+        }
+    }
+
+    fn step(&self, dir: isize) {
+        let n = *self.match_count.borrow();
+        if n == 0 {
+            return;
+        }
+        let cur = *self.current_idx.borrow() as isize;
+        let next = (cur + dir).rem_euclid(n as isize) as usize;
+        *self.current_idx.borrow_mut() = next;
+        self.run_search(false);
+    }
+}
+
+// ============================================================================
+// Safe Paste Guard
+// ============================================================================
+
+#[derive(Clone)]
+pub struct PasteGuardSheet {
+    pub scrim: gtk4::Box,
+    title_lbl: gtk4::Label,
+    subtitle_lbl: gtk4::Label,
+    chips_box: gtk4::Box,
+    preview_lbl: gtk4::Label,
+    more_lbl: gtk4::Label,
+    chk_strip_ctrl: gtk4::CheckButton,
+    chk_join_lines: gtk4::CheckButton,
+    chk_strip_nl: gtk4::CheckButton,
+    paste_sanitized_btn: gtk4::Button,
+    paste_raw_btn: gtk4::Button,
+    raw_text: Rc<RefCell<String>>,
+    target_pane: Rc<RefCell<Option<ZenPane>>>,
+    on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+}
+
+impl PasteGuardSheet {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        scrim.add_css_class("zen-scrim");
+        scrim.set_hexpand(true);
+        scrim.set_vexpand(true);
+        scrim.set_visible(false);
+
+        let sheet = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        sheet.add_css_class("zen-sheet");
+        sheet.set_halign(gtk4::Align::Center);
+        sheet.set_valign(gtk4::Align::End);
+        sheet.set_margin_bottom(24);
+        sheet.set_size_request(520, -1);
+        sheet.set_margin_start(16);
+        sheet.set_margin_end(16);
+
+        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        inner.set_margin_top(14);
+        inner.set_margin_bottom(14);
+        inner.set_margin_start(16);
+        inner.set_margin_end(16);
+
+        let title_lbl = gtk4::Label::new(None);
+        title_lbl.add_css_class("zen-hover-title");
+        title_lbl.set_xalign(0.0);
+
+        let subtitle_lbl = gtk4::Label::new(None);
+        subtitle_lbl.add_css_class("zen-hover-sub");
+        subtitle_lbl.set_xalign(0.0);
+
+        let chips_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+        let preview_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        preview_box.add_css_class("zen-paste-preview");
+        let preview_lbl = gtk4::Label::new(None);
+        preview_lbl.set_xalign(0.0);
+        preview_lbl.set_wrap(true);
+        let more_lbl = gtk4::Label::new(None);
+        more_lbl.add_css_class("zen-palette-sub");
+        more_lbl.set_xalign(0.0);
+        more_lbl.set_visible(false);
+        preview_box.append(&preview_lbl);
+        preview_box.append(&more_lbl);
+
+        let options_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let chk_strip_ctrl = gtk4::CheckButton::with_label("Strip control chars");
+        let chk_join_lines = gtk4::CheckButton::with_label("Join lines");
+        let chk_strip_nl = gtk4::CheckButton::with_label("Remove trailing ⏎");
+        options_box.append(&chk_strip_ctrl);
+        options_box.append(&chk_join_lines);
+        options_box.append(&chk_strip_nl);
+
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        btn_row.set_halign(gtk4::Align::End);
+        let cancel_btn = gtk4::Button::with_label("Cancel");
+        let paste_raw_btn = gtk4::Button::with_label("Paste Anyway");
+        let paste_sanitized_btn = gtk4::Button::with_label("Paste");
+        paste_sanitized_btn.add_css_class("suggested-action");
+
+        btn_row.append(&cancel_btn);
+        btn_row.append(&paste_raw_btn);
+        btn_row.append(&paste_sanitized_btn);
+
+        inner.append(&title_lbl);
+        inner.append(&subtitle_lbl);
+        inner.append(&chips_box);
+        inner.append(&preview_box);
+        inner.append(&options_box);
+        inner.append(&btn_row);
+        sheet.append(&inner);
+
+        let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+        let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        spacer.set_vexpand(true);
+        holder.append(&spacer);
+        holder.append(&sheet);
+        scrim.append(&holder);
+        overlay.add_overlay(&scrim);
+
+        let pg = Self {
+            scrim,
+            title_lbl,
+            subtitle_lbl,
+            chips_box,
+            preview_lbl,
+            more_lbl,
+            chk_strip_ctrl,
+            chk_join_lines,
+            chk_strip_nl,
+            paste_sanitized_btn,
+            paste_raw_btn,
+            raw_text: Rc::new(RefCell::new(String::new())),
+            target_pane: Rc::new(RefCell::new(None)),
+            on_close: Rc::new(RefCell::new(None)),
+        };
+
+        pg.wire_events(cancel_btn);
+        pg
+    }
+
+    pub fn set_on_close<F: Fn() + 'static>(&self, cb: F) {
+        *self.on_close.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn open(&self, pane: ZenPane, text: String, report: PasteSafetyReport, target_name: String) {
+        *self.target_pane.borrow_mut() = Some(pane);
+        *self.raw_text.borrow_mut() = text;
+
+        self.title_lbl.set_text(&format!(
+            "Paste {} lines ({} bytes) into {}?",
+            report.line_count, report.byte_len, target_name
+        ));
+
+        let unbracketed = report
+            .flags
+            .iter()
+            .any(|f| matches!(f, PasteFlag::UnbracketedMultiline { .. }));
+        if report.dangerous {
+            self.subtitle_lbl.set_text(
+                "Detected escape sequences or control characters — review before pasting.",
+            );
+        } else if unbracketed {
+            self.subtitle_lbl
+                .set_text("Bracketed paste is off — each line runs as it is pasted.");
+        } else {
+            self.subtitle_lbl
+                .set_text("Large or multi-line clipboard content.");
+        }
+
+        while let Some(c) = self.chips_box.first_child() {
+            self.chips_box.remove(&c);
+        }
+        for flag in &report.flags {
+            match flag {
+                PasteFlag::ControlChars(list) => {
+                    for item in list.iter().take(4) {
+                        let c = gtk4::Label::new(Some(item));
+                        c.add_css_class("zen-chip-error");
+                        self.chips_box.append(&c);
+                    }
+                }
+                PasteFlag::BracketedPasteEscape => {
+                    let c = gtk4::Label::new(Some("ESC[201~ breakout"));
+                    c.add_css_class("zen-chip-error");
+                    self.chips_box.append(&c);
+                }
+                PasteFlag::TrailingNewline => {
+                    let c = gtk4::Label::new(Some("⏎ runs immediately"));
+                    c.add_css_class("zen-chip-warn");
+                    self.chips_box.append(&c);
+                }
+                _ => {}
+            }
+        }
+
+        let preview = report
+            .preview_lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{:>2} | {l}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.preview_lbl.set_text(&preview);
+        if report.remaining_lines > 0 {
+            self.more_lbl
+                .set_text(&format!("…and {} more lines", report.remaining_lines));
+            self.more_lbl.set_visible(true);
+        } else {
+            self.more_lbl.set_visible(false);
+        }
+
+        self.chk_strip_ctrl.set_active(report.dangerous);
+        self.chk_join_lines.set_active(false);
+        self.chk_strip_nl.set_active(
+            report
+                .flags
+                .iter()
+                .any(|f| matches!(f, PasteFlag::TrailingNewline)),
+        );
+
+        if report.dangerous {
+            self.paste_sanitized_btn.set_label("Paste Sanitized");
+            self.paste_raw_btn.set_visible(true);
+        } else {
+            self.paste_sanitized_btn.set_label("Paste");
+            self.paste_raw_btn.set_visible(false);
+        }
+
+        self.scrim.set_visible(true);
+        self.paste_sanitized_btn.grab_focus();
+    }
+
+    pub fn close(&self) {
+        if !self.scrim.is_visible() {
+            return;
+        }
+        self.scrim.set_visible(false);
+        if let Some(cb) = &*self.on_close.borrow() {
+            cb();
+        }
+    }
+
+    fn wire_events(&self, cancel_btn: gtk4::Button) {
+        let pg = self.clone();
+        cancel_btn.connect_clicked(move |_| pg.close());
+
+        let pg = self.clone();
+        self.paste_sanitized_btn.connect_clicked(move |_| {
+            let sanitized = TerminalSession::sanitize_paste(
+                &pg.raw_text.borrow(),
+                pg.chk_strip_ctrl.is_active(),
+                pg.chk_join_lines.is_active(),
+                pg.chk_strip_nl.is_active(),
+            );
+            let pane = pg.target_pane.borrow().clone();
+            pg.close();
+            if let Some(p) = pane {
+                p.write_paste_text(&sanitized);
+            }
+        });
+
+        let pg = self.clone();
+        self.paste_raw_btn.connect_clicked(move |_| {
+            let raw = pg.raw_text.borrow().clone();
+            let pane = pg.target_pane.borrow().clone();
+            pg.close();
+            if let Some(p) = pane {
+                p.write_paste_text(&raw);
+            }
+        });
+
+        let key = gtk4::EventControllerKey::new();
+        let pg = self.clone();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                pg.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.scrim.add_controller(key);
+    }
+}
+
+// ============================================================================
+// URL Hover Pill
+// ============================================================================
+
+#[derive(Clone)]
+pub struct UrlHoverPill {
+    pub pill: gtk4::Box,
+    scheme_lbl: gtk4::Label,
+    host_lbl: gtk4::Label,
+    path_lbl: gtk4::Label,
+    keycap_lbl: gtk4::Label,
+}
+
+impl UrlHoverPill {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        pill.add_css_class("zen-url-pill");
+        pill.set_halign(gtk4::Align::Start);
+        pill.set_valign(gtk4::Align::End);
+        pill.set_margin_start(16);
+        pill.set_margin_end(16);
+        pill.set_margin_bottom(16);
+        pill.set_can_target(false);
+        pill.set_visible(false);
+
+        let scheme_lbl = gtk4::Label::new(None);
+        scheme_lbl.add_css_class("zen-palette-sub");
+
+        let host_lbl = gtk4::Label::new(None);
+        host_lbl.add_css_class("zen-hover-title");
+
+        let path_lbl = gtk4::Label::new(None);
+        path_lbl.add_css_class("zen-hover-sub");
+        path_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        path_lbl.set_max_width_chars(36);
+
+        let keycap_lbl = gtk4::Label::new(Some("Ctrl+Click"));
+        keycap_lbl.add_css_class("zen-keycap");
+        keycap_lbl.set_margin_start(6);
+
+        pill.append(&scheme_lbl);
+        pill.append(&host_lbl);
+        pill.append(&path_lbl);
+        pill.append(&keycap_lbl);
+        overlay.add_overlay(&pill);
+
+        Self {
+            pill,
+            scheme_lbl,
+            host_lbl,
+            path_lbl,
+            keycap_lbl,
+        }
+    }
+
+    pub fn update(&self, hovered: Option<(String, bool)>, rel_x: f64) {
+        let Some((uri, ctrl_held)) = hovered else {
+            self.pill.set_visible(false);
+            return;
+        };
+        if !ctrl_held {
+            self.pill.set_visible(false);
+            return;
+        }
+        if rel_x < 0.45 {
+            self.pill.set_halign(gtk4::Align::End);
+        } else {
+            self.pill.set_halign(gtk4::Align::Start);
+        }
+
+        if let Ok(parsed) = url::Url::parse(&uri) {
+            self.scheme_lbl
+                .set_text(&format!("{}://", parsed.scheme()));
+            self.host_lbl
+                .set_text(parsed.host_str().unwrap_or(""));
+            let tail = format!(
+                "{}{}",
+                parsed.path(),
+                parsed
+                    .query()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default()
+            );
+            self.path_lbl.set_text(&tail);
+        } else {
+            self.scheme_lbl.set_text("");
+            self.host_lbl.set_text(&uri);
+            self.path_lbl.set_text("");
+        }
+        let _ = &self.keycap_lbl;
+        self.pill.set_visible(true);
+    }
+}
+
+// ============================================================================
+// QuickSelect Controller (Ctrl+Shift+Space)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct QuickSelectState {
+    pub active: bool,
+    pub pane: Option<ZenPane>,
+    pub matches: Vec<QuickSelectMatch>,
+    pub typed: String,
+}
+
+impl Default for QuickSelectState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            pane: None,
+            matches: Vec::new(),
+            typed: String::new(),
+        }
+    }
+}
+
+fn highlight_markup(text: &str, match_indices: &[u32]) -> String {
+    let mut out = String::with_capacity(text.len() + match_indices.len() * 24);
+    for (idx, ch) in text.chars().enumerate() {
+        let esc = glib::markup_escape_text(&ch.to_string());
+        if match_indices.contains(&(idx as u32)) {
+            out.push_str("<span foreground=\"#4DA3FF\" weight=\"bold\">");
+            out.push_str(&esc);
+            out.push_str("</span>");
+        } else {
+            out.push_str(&esc);
+        }
+    }
+    out
+}
