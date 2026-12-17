@@ -73,6 +73,74 @@ mod tests {
         assert_eq!(container_from_argv(&podman_run).as_deref(), Some("dev"));
     }
 
+    fn fake_container(running: bool, paused: bool) -> ContainerInfo {
+        ContainerInfo {
+            engine: ContainerEngine::Docker,
+            name: "acados".into(),
+            image: "img".into(),
+            status: "Exited (0) 2 hours ago".into(),
+            running,
+            paused,
+        }
+    }
+
+    #[test]
+    fn attach_running_container_is_plain_exec() {
+        let (cli, args) = attach_args(&fake_container(true, false), true);
+        assert_eq!(cli, "docker");
+        assert_eq!(&args[..4], &["exec", "-it", "-u", "0"]);
+        assert!(args.contains(&"acados".to_string()));
+    }
+
+    /// Runs the generated wrapper against a fake `docker` that logs its argv.
+    fn run_wrapper(c: &ContainerInfo, start_ok: bool) -> (String, Option<i32>) {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let fake = dir.path().join("docker");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = start ] || [ \"$1\" = unpause ]; then exit {}; fi\nexit 0\n",
+                log.display(),
+                if start_ok { 0 } else { 1 }
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (prog, mut args) = attach_args(c, false);
+        assert_eq!(prog, "sh");
+        // Point the wrapper at the fake CLI (positional $1).
+        args[3] = fake.display().to_string();
+        let out = std::process::Command::new("sh")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (fs::read_to_string(&log).unwrap_or_default(), out.status.code())
+    }
+
+    #[test]
+    fn attach_stopped_container_starts_then_execs() {
+        let (calls, code) = run_wrapper(&fake_container(false, false), true);
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 2, "calls: {calls}");
+        assert_eq!(lines[0], "start acados");
+        assert!(lines[1].starts_with("exec -it -e TERM=xterm-256color acados sh -c if command -v bash"));
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn attach_paused_container_unpauses_and_failed_start_does_not_exec() {
+        let (calls, _) = run_wrapper(&fake_container(false, true), true);
+        assert!(calls.starts_with("unpause acados\n"), "calls: {calls}");
+
+        let (calls, code) = run_wrapper(&fake_container(false, false), false);
+        assert_eq!(calls.trim(), "start acados");
+        assert_eq!(code, Some(1));
+    }
+
     #[test]
     fn parses_ssh_argv_and_omits_matching_local_user() {
         let a1 = vec!["ssh".into(), "-p".into(), "2222".into(), "pi@rover".into()];
