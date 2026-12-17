@@ -53,22 +53,11 @@ window.zen.zen-ctx-root { background-color: #21171B; }
               0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
-.zen-tab-chip.container {
-  color: #FFB340;
-  background-color: rgba(255, 159, 10, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.28);
-}
-
-.zen-tab-chip.ssh {
-  color: #DA8FFF;
-  background-color: rgba(191, 90, 242, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(191, 90, 242, 0.28);
-}
-
-.zen-tab-chip.root {
-  color: #FF6482;
-  background-color: rgba(255, 55, 95, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(255, 55, 95, 0.30);
+.zen-tab-ctx.container .zen-tab-ctx-dot { background-color: #E0A458; }
+.zen-tab-ctx.ssh .zen-tab-ctx-dot { background-color: #B39BE6; }
+.zen-tab-ctx.root .zen-tab-ctx-dot {
+  background-color: #F0788C;
+  box-shadow: 0 0 0 2px rgba(240, 120, 140, 0.22);
 }
 
 .zen-tab-rename {
@@ -140,3 +129,5 @@ popover.zen-hover-card > contents {
   color: #FFD426;
   background-color: rgba(255, 214, 10, 0.14);
 }
+
+.zen-docker-running { color: #E0A458; }

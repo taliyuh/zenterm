@@ -55,6 +55,7 @@ struct TabPillWidgets {
     #[allow(dead_code)]
     rename_entry: gtk4::Text,
     branch_lbl: gtk4::Label,
+    chip_box: gtk4::Box,
     chip_lbl: gtk4::Label,
     layout_glyph: gtk4::DrawingArea,
     status_stack: gtk4::Stack,
@@ -93,34 +94,32 @@ impl TabPillWidgets {
             self.branch_lbl.set_visible(false);
         }
 
-        self.chip_lbl.remove_css_class("container");
-        self.chip_lbl.remove_css_class("ssh");
-        self.chip_lbl.remove_css_class("root");
+        for class in ["container", "ssh", "root"] {
+            self.chip_box.remove_css_class(class);
+        }
 
-        if let Some(label) = &meta.chip_label {
-            let class = match meta.context_kind {
-                ContextKind::Container => "container",
-                ContextKind::Ssh => "ssh",
-                ContextKind::Root => "root",
-                ContextKind::Local => "",
-            };
-            if !class.is_empty() {
-                self.chip_lbl.add_css_class(class);
-            }
-            if width < 180 {
-                let icon_only = match meta.context_kind {
-                    ContextKind::Container => "\u{f0868}",
-                    ContextKind::Ssh => "\u{f08c0}",
-                    ContextKind::Root => "#",
-                    ContextKind::Local => "",
-                };
-                self.chip_lbl.set_text(icon_only);
-            } else {
+        let context = match meta.context_kind {
+            ContextKind::Container => Some(("container", "Container")),
+            ContextKind::Ssh => Some(("ssh", "SSH")),
+            ContextKind::Root => Some(("root", "Root shell")),
+            ContextKind::Local => None,
+        };
+        match (context, &meta.chip_label) {
+            (Some((class, kind_name)), Some(label)) => {
+                self.chip_box.add_css_class(class);
                 self.chip_lbl.set_text(label);
+                // Root is already said by the dot; don't repeat "root" in text.
+                let show_text = width >= 180 && meta.context_kind != ContextKind::Root;
+                self.chip_lbl.set_visible(show_text);
+                let tip = if meta.context_kind == ContextKind::Root {
+                    kind_name.to_string()
+                } else {
+                    format!("{kind_name} · {label}")
+                };
+                self.chip_box.set_tooltip_text(Some(&tip));
+                self.chip_box.set_visible(true);
             }
-            self.chip_lbl.set_visible(true);
-        } else {
-            self.chip_lbl.set_visible(false);
+            _ => self.chip_box.set_visible(false),
         }
 
         self.layout_glyph
@@ -640,10 +639,23 @@ impl ZenTabStrip {
         branch_lbl.set_visible(false);
         branch_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
+        // Context marker (container / ssh / root): a small tinted dot followed
+        // by the name in the tab's secondary text style.
+        let chip_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        chip_box.add_css_class("zen-tab-ctx");
+        chip_box.set_valign(gtk4::Align::Center);
+        chip_box.set_visible(false);
+        let chip_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        chip_dot.add_css_class("zen-tab-ctx-dot");
+        chip_dot.set_valign(gtk4::Align::Center);
+        chip_dot.set_halign(gtk4::Align::Center);
         let chip_lbl = gtk4::Label::new(None);
-        chip_lbl.add_css_class("zen-tab-chip");
+        chip_lbl.add_css_class("zen-tab-ctx-label");
         chip_lbl.set_valign(gtk4::Align::Center);
-        chip_lbl.set_visible(false);
+        chip_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        chip_lbl.set_max_width_chars(14);
+        chip_box.append(&chip_dot);
+        chip_box.append(&chip_lbl);
 
         // 12x10 mini split layout glyph
         let layout_glyph = gtk4::DrawingArea::new();
@@ -791,7 +803,7 @@ impl ZenTabStrip {
         button.append(&icon_lbl);
         button.append(&title_stack);
         button.append(&branch_lbl);
-        button.append(&chip_lbl);
+        button.append(&chip_box);
         button.append(&layout_glyph);
         button.append(&status_stack);
 
@@ -980,6 +992,7 @@ impl ZenTabStrip {
             title_lbl,
             rename_entry,
             branch_lbl,
+            chip_box,
             chip_lbl,
             layout_glyph,
             status_stack,

@@ -737,7 +737,7 @@ impl DockerPicker {
 
             let dot = gtk4::Label::new(Some(if c.running { "●" } else { "○" }));
             if c.running {
-                dot.add_css_class("zen-tab-chip");
+                dot.add_css_class("zen-docker-running");
             } else {
                 dot.add_css_class("zen-palette-sub");
             }
