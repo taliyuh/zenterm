@@ -73,7 +73,6 @@ impl PtyHandle {
         tcsetwinsize(&user_fd, winsize).map_err(io_err)?;
 
         let user_raw = user_fd.as_raw_fd();
-        let ctrl_raw = controller.as_raw_fd();
 
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args);
@@ -100,7 +99,6 @@ impl PtyHandle {
                 dup2_stdin(user_borrowed).map_err(io_err)?;
                 dup2_stdout(user_borrowed).map_err(io_err)?;
                 dup2_stderr(user_borrowed).map_err(io_err)?;
-                let _ = ctrl_raw;
                 Ok(())
             });
         }
@@ -211,6 +209,21 @@ impl PtyHandle {
 impl Drop for PtyHandle {
     fn drop(&mut self) {
         self.send_sighup();
+        // Reap the child so closed panes don't leave zombie processes behind.
+        let Ok(child) = self.child.get_mut() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = child.id();
+        let _ = thread::Builder::new()
+            .name("zenterm-pty-reaper".to_string())
+            .spawn(move || {
+                if let Some(pid) = Pid::from_raw(pid as i32) {
+                    let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
+                }
+            });
     }
 }
 
