@@ -1,3 +1,4 @@
+use crate::atlas::ShelfAtlas;
 use crate::font::{CellMetrics, DrawGlyph, FontEngine};
 use glow::HasContext;
 use std::collections::HashMap;
@@ -27,9 +28,27 @@ pub struct TerminalRenderer {
     vbo: glow::Buffer,
     mono_tex: glow::Texture,
     color_tex: glow::Texture,
-    mono_tex_size: (u32, u32),
-    color_tex_size: (u32, u32),
+    mono_sync: AtlasSync,
+    color_sync: AtlasSync,
     image_textures: HashMap<u64, glow::Texture>,
+    u_quad_viewport: Option<glow::UniformLocation>,
+    u_glyph_viewport: Option<glow::UniformLocation>,
+    u_glyph_is_color: Option<glow::UniformLocation>,
+    u_glyph_tex: Option<glow::UniformLocation>,
+    // Per-frame scratch buffers, kept to avoid reallocating every frame.
+    quad_verts: Vec<f32>,
+    mono_verts: Vec<f32>,
+    color_verts: Vec<f32>,
+    qs_mono_verts: Vec<f32>,
+    glyphs: Vec<DrawGlyph>,
+}
+
+/// What this renderer's GL texture currently holds of a (possibly shared) atlas.
+#[derive(Debug, Clone, Copy, Default)]
+struct AtlasSync {
+    epoch: u64,
+    generation: u64,
+    size: (u32, u32),
 }
 
 impl TerminalRenderer {
@@ -110,15 +129,24 @@ impl TerminalRenderer {
         let color_tex = create_texture(gl)?;
 
         Ok(Self {
+            u_quad_viewport: gl.get_uniform_location(quad_program, "u_viewport"),
+            u_glyph_viewport: gl.get_uniform_location(glyph_program, "u_viewport"),
+            u_glyph_is_color: gl.get_uniform_location(glyph_program, "u_is_color"),
+            u_glyph_tex: gl.get_uniform_location(glyph_program, "u_tex"),
             quad_program,
             glyph_program,
             vao,
             vbo,
             mono_tex,
             color_tex,
-            mono_tex_size: (0, 0),
-            color_tex_size: (0, 0),
+            mono_sync: AtlasSync::default(),
+            color_sync: AtlasSync::default(),
             image_textures: HashMap::new(),
+            quad_verts: Vec::new(),
+            mono_verts: Vec::new(),
+            color_verts: Vec::new(),
+            qs_mono_verts: Vec::new(),
+            glyphs: Vec::new(),
         })
     }
 
@@ -205,20 +233,16 @@ impl TerminalRenderer {
         );
         gl.clear(glow::COLOR_BUFFER_BIT);
 
-        let mut quad_verts: Vec<f32> = Vec::with_capacity(snapshot.cells.len() * 6 * 6);
-        let mut mono_verts: Vec<f32> = Vec::with_capacity(snapshot.cells.len() * 6 * 8);
-        let mut color_verts: Vec<f32> = Vec::new();
-
-        // Build row slices for ligature-aware shaping
-        let mut rows_vec: Vec<Vec<&zenterm_vt::CellSnapshot>> = vec![Vec::new(); snapshot.rows];
-        for cell in &snapshot.cells {
-            if cell.row < snapshot.rows {
-                rows_vec[cell.row].push(cell);
-            }
-        }
-        for r in &mut rows_vec {
-            r.sort_by_key(|c| c.col);
-        }
+        let mut quad_verts = std::mem::take(&mut self.quad_verts);
+        let mut mono_verts = std::mem::take(&mut self.mono_verts);
+        let mut color_verts = std::mem::take(&mut self.color_verts);
+        let mut qs_mono_verts = std::mem::take(&mut self.qs_mono_verts);
+        let mut shaped_glyphs = std::mem::take(&mut self.glyphs);
+        quad_verts.clear();
+        mono_verts.clear();
+        color_verts.clear();
+        qs_mono_verts.clear();
+        shaped_glyphs.clear();
 
         let cw = metrics.cell_width as f32;
         let ch = metrics.cell_height as f32;
@@ -293,15 +317,21 @@ impl TerminalRenderer {
             }
         }
 
-        // 2. Shape & rasterize visible rows into atlases
-        let mut shaped_glyphs: Vec<DrawGlyph> = Vec::with_capacity(snapshot.cells.len());
-        for row_cells in &rows_vec {
-            if !row_cells.is_empty() {
-                shaped_glyphs.extend(fonts.shape_and_prepare_row(row_cells));
+        // 2. Shape & rasterize visible rows into atlases. Snapshot cells are in
+        // row-major order, so each row is a contiguous slice.
+        let mut base = 0usize;
+        for row_cells in snapshot.cells.chunk_by(|a, b| a.row == b.row) {
+            if row_cells[0].row < snapshot.rows {
+                let before = shaped_glyphs.len();
+                fonts.shape_row_into(row_cells, &mut shaped_glyphs);
+                for g in &mut shaped_glyphs[before..] {
+                    g.cell_idx += base;
+                }
             }
+            base += row_cells.len();
         }
 
-        // Sync atlases to GPU if dirty
+        // Upload only the atlas rows that changed
         self.sync_atlases(gl, fonts);
 
         let mw = fonts.mono_atlas.width.max(1) as f32;
@@ -309,22 +339,11 @@ impl TerminalRenderer {
         let colw = fonts.color_atlas.width.max(1) as f32;
         let colh = fonts.color_atlas.height.max(1) as f32;
 
-        //Lookup map for cell states when coloring shaped glyphs
-        let mut cell_lookup: Vec<Option<&zenterm_vt::CellSnapshot>> =
-            vec![None; snapshot.cols * snapshot.rows];
-        for cell in &snapshot.cells {
-            if cell.row < snapshot.rows && cell.col < snapshot.cols {
-                cell_lookup[cell.row * snapshot.cols + cell.col] = Some(cell);
-            }
-        }
-
         for g in &shaped_glyphs {
             if g.entry.width == 0 || g.entry.height == 0 {
                 continue;
             }
-            let cell = cell_lookup
-                .get(g.row * snapshot.cols + g.col)
-                .and_then(|o| *o);
+            let cell = snapshot.cells.get(g.cell_idx);
             let fg = if let Some(c) = cell {
                 if c.search_current {
                     [
@@ -407,7 +426,6 @@ impl TerminalRenderer {
         }
 
         // 4. QuickSelect overlay (dim + match backgrounds + hint badges + crisp hint glyphs)
-        let mut qs_mono_verts: Vec<f32> = Vec::new();
         if let Some((qs_matches, typed_prefix)) = state.quick_select {
             push_quad(&mut quad_verts, 0.0, 0.0, vw, vh, [0.0, 0.0, 0.0, 0.35]);
             let mut qs_glyphs = Vec::new();
@@ -460,6 +478,12 @@ impl TerminalRenderer {
         self.draw_textured(gl, vw, vh, self.mono_tex, false, &mono_verts);
         self.draw_textured(gl, vw, vh, self.color_tex, true, &color_verts);
         self.draw_textured(gl, vw, vh, self.mono_tex, false, &qs_mono_verts);
+
+        self.quad_verts = quad_verts;
+        self.mono_verts = mono_verts;
+        self.color_verts = color_verts;
+        self.qs_mono_verts = qs_mono_verts;
+        self.glyphs = shaped_glyphs;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,7 +501,7 @@ impl TerminalRenderer {
         if images.is_empty() {
             return;
         }
-        if self.image_textures.len() > 64 {
+        if self.image_textures.len() > 16 {
             let active_ids: std::collections::HashSet<u64> =
                 images.iter().map(|i| i.image_id).collect();
             let stale: Vec<u64> = self
@@ -525,73 +549,8 @@ impl TerminalRenderer {
     }
 
     unsafe fn sync_atlases(&mut self, gl: &glow::Context, fonts: &mut FontEngine) {
-        if fonts.mono_atlas.dirty {
-            let w = fonts.mono_atlas.width;
-            let h = fonts.mono_atlas.height;
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.mono_tex));
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            if self.mono_tex_size != (w, h) {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::R8 as i32,
-                    w as i32,
-                    h as i32,
-                    0,
-                    glow::RED,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&fonts.mono_atlas.data)),
-                );
-                self.mono_tex_size = (w, h);
-            } else {
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    glow::RED,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&fonts.mono_atlas.data)),
-                );
-            }
-            fonts.mono_atlas.dirty = false;
-        }
-
-        if fonts.color_atlas.dirty {
-            let w = fonts.color_atlas.width;
-            let h = fonts.color_atlas.height;
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.color_tex));
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            if self.color_tex_size != (w, h) {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    w as i32,
-                    h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&fonts.color_atlas.data)),
-                );
-                self.color_tex_size = (w, h);
-            } else {
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&fonts.color_atlas.data)),
-                );
-            }
-            fonts.color_atlas.dirty = false;
-        }
+        sync_atlas(gl, self.mono_tex, &mut fonts.mono_atlas, &mut self.mono_sync, glow::R8, glow::RED, 1);
+        sync_atlas(gl, self.color_tex, &mut fonts.color_atlas, &mut self.color_sync, glow::RGBA8, glow::RGBA, 4);
     }
 
     unsafe fn draw_quads(&self, gl: &glow::Context, vw: f32, vh: f32, verts: &[f32]) {
@@ -599,9 +558,7 @@ impl TerminalRenderer {
             return;
         }
         gl.use_program(Some(self.quad_program));
-        if let Some(loc) = gl.get_uniform_location(self.quad_program, "u_viewport") {
-            gl.uniform_2_f32(Some(&loc), vw, vh);
-        }
+        gl.uniform_2_f32(self.u_quad_viewport.as_ref(), vw, vh);
         gl.bind_vertex_array(Some(self.vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
         let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4);
@@ -630,15 +587,9 @@ impl TerminalRenderer {
             return;
         }
         gl.use_program(Some(self.glyph_program));
-        if let Some(loc) = gl.get_uniform_location(self.glyph_program, "u_viewport") {
-            gl.uniform_2_f32(Some(&loc), vw, vh);
-        }
-        if let Some(loc) = gl.get_uniform_location(self.glyph_program, "u_is_color") {
-            gl.uniform_1_i32(Some(&loc), i32::from(is_color));
-        }
-        if let Some(loc) = gl.get_uniform_location(self.glyph_program, "u_tex") {
-            gl.uniform_1_i32(Some(&loc), 0);
-        }
+        gl.uniform_2_f32(self.u_glyph_viewport.as_ref(), vw, vh);
+        gl.uniform_1_i32(self.u_glyph_is_color.as_ref(), i32::from(is_color));
+        gl.uniform_1_i32(self.u_glyph_tex.as_ref(), 0);
 
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -658,6 +609,55 @@ impl TerminalRenderer {
 
         gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 8) as i32);
     }
+}
+
+/// Brings `tex` up to date with `atlas`: a full upload after a clear/grow,
+/// otherwise only the band of rows touched by new glyphs.
+unsafe fn sync_atlas(
+    gl: &glow::Context,
+    tex: glow::Texture,
+    atlas: &mut ShelfAtlas,
+    sync: &mut AtlasSync,
+    internal: u32,
+    format: u32,
+    channels: usize,
+) {
+    let (w, h) = (atlas.width, atlas.height);
+    let align = if channels == 1 { 1 } else { 4 };
+    if sync.epoch != atlas.epoch || sync.size != (w, h) {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, align);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            internal as i32,
+            w as i32,
+            h as i32,
+            0,
+            format,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&atlas.data)),
+        );
+        *sync = AtlasSync { epoch: atlas.epoch, generation: atlas.generation, size: (w, h) };
+    } else if let Some((y0, y1)) = atlas.dirty_rows_since(sync.generation) {
+        let row_bytes = w as usize * channels;
+        let band = &atlas.data[y0 as usize * row_bytes..y1 as usize * row_bytes];
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, align);
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            y0 as i32,
+            w as i32,
+            (y1 - y0) as i32,
+            format,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(band)),
+        );
+        sync.generation = atlas.generation;
+    }
+    atlas.dirty = false;
 }
 
 fn effective_fg(

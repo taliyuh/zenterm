@@ -11,4 +11,5 @@ glow.workspace = true
 fontdb.workspace = true
 rustybuzz.workspace = true
 swash.workspace = true
+memmap2.workspace = true
 tracing.workspace = true

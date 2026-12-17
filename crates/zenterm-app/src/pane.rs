@@ -76,7 +76,8 @@ impl Default for TabMeta {
 struct PaneState {
     session: TerminalSession,
     pty: PtyHandle,
-    fonts: FontEngine,
+    /// Shared with every pane that uses the same font settings.
+    fonts: Rc<RefCell<FontEngine>>,
     renderer: Option<TerminalRenderer>,
     gl: Option<glow::Context>,
     fb_size: (i32, i32),
@@ -202,7 +203,7 @@ impl ZenPane {
             config.security.clone(),
             config.paste.clone(),
         );
-        let fonts = FontEngine::new(config.font.clone(), 1.0, is_dark);
+        let fonts = FontEngine::shared(config.font.clone(), 1.0, is_dark);
 
         let pane_id = NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed);
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -503,7 +504,7 @@ impl ZenPane {
             st.session
                 .update_configs(config.security.clone(), config.paste.clone());
             let scale = self.gl_area.scale_factor() as f64;
-            st.fonts.update(config.font.clone(), scale, is_dark);
+            sync_fonts(&mut st, scale);
         }
         self.gl_area.queue_render();
         self.scrollbar.queue_draw();
@@ -606,9 +607,7 @@ impl ZenPane {
             let mut st = self.state.borrow_mut();
             st.config.font.size = (st.config.font.size + delta).clamp(8.0, 32.0);
             let scale = self.gl_area.scale_factor() as f64;
-            let fcfg = st.config.font.clone();
-            let dark = st.is_dark;
-            st.fonts.update(fcfg, scale, dark);
+            sync_fonts(&mut st, scale);
             st.config.font.size
         };
         self.gl_area.queue_render();
@@ -620,9 +619,7 @@ impl ZenPane {
             let mut st = self.state.borrow_mut();
             st.config.font.size = 14.0;
             let scale = self.gl_area.scale_factor() as f64;
-            let fcfg = st.config.font.clone();
-            let dark = st.is_dark;
-            st.fonts.update(fcfg, scale, dark);
+            sync_fonts(&mut st, scale);
         }
         self.gl_area.queue_render();
         self.notify_hud("Font size: 14 pt".to_string());
@@ -713,11 +710,9 @@ impl ZenPane {
                 }
             };
 
-            let font_cfg = st.config.font.clone();
-            let is_dark = st.is_dark;
-            st.fonts.update(font_cfg, scale, is_dark);
+            sync_fonts(&mut st, scale);
 
-            let metrics = st.fonts.metrics();
+            let metrics = st.fonts.borrow().metrics();
             let pad_x = (st.config.terminal.padding_x as f64 * scale).round() as i32 * 2;
             let pad_y = (st.config.terminal.padding_y as f64 * scale).round() as i32 * 2;
             let new_cols = ((fb_w - pad_x).max(metrics.cell_width as i32 * 2)
@@ -760,14 +755,15 @@ impl ZenPane {
             let PaneState {
                 ref gl,
                 ref mut renderer,
-                ref mut fonts,
+                ref fonts,
                 ..
             } = *st;
-            if let (Some(gl), Some(renderer)) = (gl.as_ref(), renderer.as_mut()) {
+            let rendered = if let (Some(gl), Some(renderer)) = (gl.as_ref(), renderer.as_mut()) {
+                let mut fonts = fonts.borrow_mut();
                 unsafe {
                     renderer.render(
                         gl,
-                        fonts,
+                        &mut fonts,
                         &snapshot,
                         (fb_w, fb_h),
                         scale,
@@ -775,6 +771,11 @@ impl ZenPane {
                         render_state,
                     );
                 }
+                true
+            } else {
+                false
+            };
+            if rendered {
                 st.render_count = st.render_count.saturating_add(1);
             }
 
@@ -1196,7 +1197,7 @@ impl ZenPane {
     fn pixel_to_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         let st = self.state.borrow();
         let scale = self.gl_area.scale_factor().max(1) as f64;
-        let metrics = st.fonts.metrics();
+        let metrics = st.fonts.borrow().metrics();
         let fb_w = (self.gl_area.width() as f64 * scale).round() as i32;
         let fb_h = (self.gl_area.height() as f64 * scale).round() as i32;
         let (ox, oy) = TerminalRenderer::grid_origin(
@@ -1302,6 +1303,14 @@ impl ZenPane {
             }
             glib::ControlFlow::Continue
         });
+    }
+}
+
+/// Points the pane at the shared font engine for its current settings.
+fn sync_fonts(st: &mut PaneState, scale: f64) {
+    let up_to_date = st.fonts.borrow().matches(&st.config.font, scale, st.is_dark);
+    if !up_to_date {
+        st.fonts = FontEngine::shared(st.config.font.clone(), scale, st.is_dark);
     }
 }
 

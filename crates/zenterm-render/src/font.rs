@@ -2,9 +2,12 @@ use crate::atlas::{AtlasEntry, ShelfAtlas};
 use crate::box_drawing::{is_procedural_glyph, rasterize_procedural};
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use rustybuzz::{ttf_parser::Tag, Feature, UnicodeBuffer};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::sync::Arc;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
@@ -22,21 +25,102 @@ pub struct CellMetrics {
     pub ppem_u32: u32,
 }
 
-#[derive(Debug, Clone)]
+/// A loaded font face. Font bytes are memory-mapped once per file for the whole
+/// process and never unmapped, so faces can borrow them for `'static` and be
+/// parsed exactly once instead of on every shaping call.
 struct LoadedFont {
-    data: Arc<Vec<u8>>,
+    data: &'static [u8],
     face_index: u32,
+    rb_face: Option<rustybuzz::Face<'static>>,
 }
 
 impl LoadedFont {
-    fn as_swash(&self) -> Option<FontRef<'_>> {
-        FontRef::from_index(&self.data, self.face_index as usize)
+    fn new(data: &'static [u8], face_index: u32) -> Self {
+        Self {
+            data,
+            face_index,
+            rb_face: rustybuzz::Face::from_slice(data, face_index),
+        }
     }
 
-    fn as_rustybuzz(&self) -> Option<rustybuzz::Face<'_>> {
-        rustybuzz::Face::from_slice(&self.data, self.face_index)
+    fn as_swash(&self) -> Option<FontRef<'static>> {
+        FontRef::from_index(self.data, self.face_index as usize)
     }
 }
+
+thread_local! {
+    /// System font database, scanned once per process (not once per pane).
+    static FONT_DB: std::cell::OnceCell<Rc<Database>> = const { std::cell::OnceCell::new() };
+    /// Font file bytes, keyed by path, shared by every engine.
+    static FONT_BYTES: RefCell<HashMap<PathBuf, &'static [u8]>> = RefCell::new(HashMap::new());
+    /// Live engines, so panes with identical font settings share glyph atlases.
+    static ENGINES: RefCell<Vec<(FontConfig, u64, bool, Weak<RefCell<FontEngine>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn shared_db() -> Rc<Database> {
+    FONT_DB.with(|cell| {
+        Rc::clone(cell.get_or_init(|| {
+            let mut db = Database::new();
+            db.load_system_fonts();
+            Rc::new(db)
+        }))
+    })
+}
+
+fn map_font_file(path: &Path) -> Option<&'static [u8]> {
+    if let Some(bytes) = FONT_BYTES.with(|m| m.borrow().get(path).copied()) {
+        return Some(bytes);
+    }
+    let file = fs::File::open(path).ok()?;
+    // Safety: font files are treated as read-only system assets. The mapping is
+    // intentionally leaked so glyph data can be borrowed for the process lifetime.
+    let bytes: &'static [u8] = match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(mmap) => {
+            let leaked: &'static memmap2::Mmap = Box::leak(Box::new(mmap));
+            &leaked[..]
+        }
+        Err(_) => Box::leak(fs::read(path).ok()?.into_boxed_slice()),
+    };
+    FONT_BYTES.with(|m| m.borrow_mut().insert(path.to_path_buf(), bytes));
+    Some(bytes)
+}
+
+/// Small, fast non-cryptographic hasher (FxHash) for the hot shaping caches.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxBuild = BuildHasherDefault<FxHasher>;
+
+/// One shaped glyph of a cached row: which cell (index into the row slice) it
+/// belongs to and where it lives in the atlas.
+#[derive(Debug, Clone, Copy)]
+struct CachedGlyph {
+    cell_idx: u32,
+    entry: AtlasEntry,
+}
+
+const ROW_CACHE_LIMIT: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
@@ -56,6 +140,8 @@ struct ProceduralKey {
 
 #[derive(Debug, Clone)]
 pub struct DrawGlyph {
+    /// Index of the owning cell within the row slice passed to shaping.
+    pub cell_idx: usize,
     pub col: usize,
     pub row: usize,
     pub fg: [u8; 3],
@@ -63,7 +149,7 @@ pub struct DrawGlyph {
 }
 
 pub struct FontEngine {
-    db: Database,
+    db: Rc<Database>,
     regular_idx: usize,
     bold_idx: usize,
     italic_idx: usize,
@@ -73,8 +159,14 @@ pub struct FontEngine {
     scale_ctx: ScaleContext,
     pub mono_atlas: ShelfAtlas,
     pub color_atlas: ShelfAtlas,
-    glyph_cache: HashMap<GlyphKey, AtlasEntry>,
-    proc_cache: HashMap<ProceduralKey, AtlasEntry>,
+    glyph_cache: HashMap<GlyphKey, AtlasEntry, FxBuild>,
+    proc_cache: HashMap<ProceduralKey, AtlasEntry, FxBuild>,
+    /// Which font renders a char, keyed by (char, primary font index).
+    font_for_char: HashMap<(char, usize), usize, FxBuild>,
+    /// Shaped rows keyed by their exact content (chars + shaping-relevant flags).
+    row_cache: HashMap<Box<[u32]>, Rc<[CachedGlyph]>, FxBuild>,
+    row_key_buf: Vec<u32>,
+    features: Vec<Feature>,
     config: FontConfig,
     scale_factor: f64,
     is_dark: bool,
@@ -83,11 +175,8 @@ pub struct FontEngine {
 
 impl FontEngine {
     pub fn new(config: FontConfig, scale_factor: f64, is_dark: bool) -> Self {
-        let mut db = Database::new();
-        db.load_system_fonts();
-
         let mut engine = Self {
-            db,
+            db: shared_db(),
             regular_idx: 0,
             bold_idx: 0,
             italic_idx: 0,
@@ -97,8 +186,12 @@ impl FontEngine {
             scale_ctx: ScaleContext::new(),
             mono_atlas: ShelfAtlas::new(1024, 4096, 1),
             color_atlas: ShelfAtlas::new(512, 2048, 4),
-            glyph_cache: HashMap::new(),
-            proc_cache: HashMap::new(),
+            glyph_cache: HashMap::default(),
+            proc_cache: HashMap::default(),
+            font_for_char: HashMap::default(),
+            row_cache: HashMap::default(),
+            row_key_buf: Vec::new(),
+            features: Vec::new(),
             config,
             scale_factor: scale_factor.max(0.5),
             is_dark,
@@ -113,7 +206,48 @@ impl FontEngine {
         };
         engine.reload_fonts();
         engine.recompute_metrics();
+        engine.rebuild_features();
         engine
+    }
+
+    /// Returns the engine shared by every pane with the same font settings,
+    /// creating it on first use. Sharing avoids re-scanning system fonts,
+    /// re-loading font files and duplicating glyph atlases per pane.
+    pub fn shared(config: FontConfig, scale_factor: f64, is_dark: bool) -> Rc<RefCell<FontEngine>> {
+        let scale_factor = scale_factor.max(0.5);
+        let scale_bits = scale_factor.to_bits();
+        let existing = ENGINES.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|(_, _, _, w)| w.strong_count() > 0);
+            list.iter()
+                .find(|(c, s, d, _)| *s == scale_bits && *d == is_dark && *c == config)
+                .and_then(|(_, _, _, w)| w.upgrade())
+        });
+        if let Some(engine) = existing {
+            return engine;
+        }
+        let engine = Rc::new(RefCell::new(FontEngine::new(config.clone(), scale_factor, is_dark)));
+        ENGINES.with(|list| {
+            list.borrow_mut()
+                .push((config, scale_bits, is_dark, Rc::downgrade(&engine)))
+        });
+        engine
+    }
+
+    /// True if this engine was built for exactly these settings.
+    pub fn matches(&self, config: &FontConfig, scale_factor: f64, is_dark: bool) -> bool {
+        self.is_dark == is_dark
+            && (self.scale_factor - scale_factor.max(0.5)).abs() <= 0.01
+            && self.config == *config
+    }
+
+    fn rebuild_features(&mut self) {
+        let on = u32::from(self.config.ligatures);
+        self.features = vec![
+            Feature::new(Tag::from_bytes(b"calt"), on, ..),
+            Feature::new(Tag::from_bytes(b"clig"), on, ..),
+            Feature::new(Tag::from_bytes(b"liga"), on, ..),
+        ];
     }
 
     pub fn update(&mut self, config: FontConfig, scale_factor: f64, is_dark: bool) -> bool {
@@ -136,8 +270,16 @@ impl FontEngine {
             self.recompute_metrics();
             self.glyph_cache.clear();
             self.proc_cache.clear();
+            self.font_for_char.clear();
+            self.row_cache.clear();
             self.mono_atlas.clear();
             self.color_atlas.clear();
+        }
+        if self.features.is_empty()
+            || (self.features[0].value != 0) != self.config.ligatures
+        {
+            self.rebuild_features();
+            self.row_cache.clear();
         }
         fonts_changed
     }
@@ -226,13 +368,20 @@ impl FontEngine {
     fn load_fontdb_id(&mut self, id: fontdb::ID) -> Option<usize> {
         let face = self.db.face(id)?;
         let face_index = face.index;
-        let data = match &face.source {
-            fontdb::Source::File(path) => Arc::new(fs::read(path).ok()?),
-            fontdb::Source::Binary(bin) => Arc::new(bin.as_ref().as_ref().to_vec()),
-            fontdb::Source::SharedFile(path, _) => Arc::new(fs::read(path).ok()?),
+        let data: &'static [u8] = match &face.source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => map_font_file(path)?,
+            fontdb::Source::Binary(bin) => Box::leak(bin.as_ref().as_ref().to_vec().into_boxed_slice()),
         };
+        // Reuse an already-loaded face (e.g. bold == regular for variable fonts).
+        if let Some(existing) = self
+            .fonts
+            .iter()
+            .position(|f| std::ptr::eq(f.data, data) && f.face_index == face_index)
+        {
+            return Some(existing);
+        }
         let idx = self.fonts.len();
-        self.fonts.push(LoadedFont { data, face_index });
+        self.fonts.push(LoadedFont::new(data, face_index));
         Some(idx)
     }
 
@@ -268,24 +417,81 @@ impl FontEngine {
         }
     }
 
-    pub fn shape_and_prepare_row(&mut self, row_cells: &[&CellSnapshot]) -> Vec<DrawGlyph> {
+    pub fn shape_and_prepare_row(&mut self, row_cells: &[CellSnapshot]) -> Vec<DrawGlyph> {
         let mut out = Vec::with_capacity(row_cells.len());
+        self.shape_row_into(row_cells, &mut out);
+        out
+    }
+
+    /// Shapes one row (cells in column order) and appends its glyphs to `out`.
+    /// Rows are cached by content, so unchanged rows cost a hash lookup.
+    pub fn shape_row_into(&mut self, row_cells: &[CellSnapshot], out: &mut Vec<DrawGlyph>) {
+        let Some(first) = row_cells.first() else {
+            return;
+        };
+        let row = first.row;
+
+        let mut key = std::mem::take(&mut self.row_key_buf);
+        key.clear();
+        for c in row_cells {
+            let bits = u32::from(c.flags.bold)
+                | (u32::from(c.flags.italic) << 1)
+                | (u32::from(c.flags.wide_char) << 2)
+                | (u32::from(c.flags.wide_char_spacer) << 3);
+            key.push(c.c as u32 | (bits << 21));
+            for &zw in &c.zerowidth {
+                key.push(zw as u32 | (1 << 30));
+            }
+            // Column positions matter for cached cell indices: mark gaps.
+            key.push(c.col as u32 | (1 << 31));
+        }
+
+        let cached = self.row_cache.get(key.as_slice()).cloned();
+        let glyphs = match cached {
+            Some(g) => {
+                self.row_key_buf = key;
+                g
+            }
+            None => {
+                let mut fresh = Vec::new();
+                self.shape_row_uncached(row_cells, &mut fresh);
+                let g: Rc<[CachedGlyph]> = fresh.into();
+                if self.row_cache.len() >= ROW_CACHE_LIMIT {
+                    self.row_cache.clear();
+                }
+                self.row_cache.insert(key.clone().into_boxed_slice(), Rc::clone(&g));
+                self.row_key_buf = key;
+                g
+            }
+        };
+
+        out.reserve(glyphs.len());
+        for g in glyphs.iter() {
+            let cell = &row_cells[g.cell_idx as usize];
+            out.push(DrawGlyph {
+                cell_idx: g.cell_idx as usize,
+                col: cell.col,
+                row,
+                fg: cell.fg,
+                entry: g.entry,
+            });
+        }
+    }
+
+    fn shape_row_uncached(&mut self, row_cells: &[CellSnapshot], out: &mut Vec<CachedGlyph>) {
         let mut i = 0;
+        let mut run_text = String::new();
+        let mut byte_to_cell_idx = Vec::new();
 
         while i < row_cells.len() {
-            let cell = row_cells[i];
+            let cell = &row_cells[i];
             if cell.flags.wide_char_spacer {
                 i += 1;
                 continue;
             }
             if is_procedural_glyph(cell.c) && cell.zerowidth.is_empty() {
                 if let Some(entry) = self.ensure_procedural(cell.c) {
-                    out.push(DrawGlyph {
-                        col: cell.col,
-                        row: cell.row,
-                        fg: cell.fg,
-                        entry,
-                    });
+                    out.push(CachedGlyph { cell_idx: i as u32, entry });
                 }
                 i += 1;
                 continue;
@@ -299,12 +505,11 @@ impl FontEngine {
             // Group a run of contiguous non-procedural, non-space cells sharing bold/italic
             let bold = cell.flags.bold;
             let italic = cell.flags.italic;
-            let run_start = i;
-            let mut run_text = String::new();
-            let mut byte_to_cell_idx = Vec::new();
+            run_text.clear();
+            byte_to_cell_idx.clear();
 
             while i < row_cells.len() {
-                let c = row_cells[i];
+                let c = &row_cells[i];
                 if c.flags.wide_char_spacer {
                     i += 1;
                     continue;
@@ -317,7 +522,6 @@ impl FontEngine {
                 {
                     break;
                 }
-                let start_b = run_text.len();
                 run_text.push(c.c);
                 for &zw in &c.zerowidth {
                     run_text.push(zw);
@@ -325,7 +529,6 @@ impl FontEngine {
                 while byte_to_cell_idx.len() < run_text.len() {
                     byte_to_cell_idx.push(i);
                 }
-                let _ = start_b;
                 i += 1;
             }
 
@@ -336,21 +539,18 @@ impl FontEngine {
                 (true, true) => self.bold_italic_idx,
             };
 
-            let _ = run_start;
-            self.shape_run_into(&run_text, &byte_to_cell_idx, row_cells, primary_idx, bold, &mut out);
+            self.shape_run_into(&run_text, &byte_to_cell_idx, row_cells, primary_idx, bold, out);
         }
-
-        out
     }
 
     fn shape_run_into(
         &mut self,
         run_text: &str,
         byte_to_cell_idx: &[usize],
-        row_cells: &[&CellSnapshot],
+        row_cells: &[CellSnapshot],
         primary_idx: usize,
         bold: bool,
-        out: &mut Vec<DrawGlyph>,
+        out: &mut Vec<CachedGlyph>,
     ) {
         if run_text.is_empty() || self.fonts.is_empty() {
             return;
@@ -379,31 +579,34 @@ impl FontEngine {
                     .get(abs_byte)
                     .copied()
                     .unwrap_or_else(|| *byte_to_cell_idx.last().unwrap_or(&0));
-                let cell = row_cells[cell_idx];
-                if let Some(entry) = self.ensure_glyph(font_idx, sg.glyph_id, weight, cell.flags.wide_char) {
+                let wide = row_cells[cell_idx].flags.wide_char;
+                if let Some(entry) = self.ensure_glyph(font_idx, sg.glyph_id, weight, wide) {
                     if entry.width > 0 && entry.height > 0 {
-                        out.push(DrawGlyph {
-                            col: cell.col,
-                            row: cell.row,
-                            fg: cell.fg,
-                            entry,
-                        });
+                        out.push(CachedGlyph { cell_idx: cell_idx as u32, entry });
                     }
                 }
             }
         }
     }
 
-    fn pick_font_for_char(&self, ch: char, primary_idx: usize) -> usize {
-        if self.font_has_glyph(primary_idx, ch) {
+    fn pick_font_for_char(&mut self, ch: char, primary_idx: usize) -> usize {
+        if ch.is_ascii() {
             return primary_idx;
         }
-        for &fb in &self.fallback_indices {
-            if self.font_has_glyph(fb, ch) {
-                return fb;
+        if let Some(&idx) = self.font_for_char.get(&(ch, primary_idx)) {
+            return idx;
+        }
+        let mut found = primary_idx;
+        if !self.font_has_glyph(primary_idx, ch) {
+            for &fb in &self.fallback_indices {
+                if self.font_has_glyph(fb, ch) {
+                    found = fb;
+                    break;
+                }
             }
         }
-        primary_idx
+        self.font_for_char.insert((ch, primary_idx), found);
+        found
     }
 
     fn font_has_glyph(&self, font_idx: usize, ch: char) -> bool {
@@ -415,30 +618,13 @@ impl FontEngine {
     }
 
     fn shape_with_font(&self, text: &str, font_idx: usize) -> Vec<ShapedGlyph> {
-        let Some(loaded) = self.fonts.get(font_idx) else {
-            return Vec::new();
-        };
-        let Some(face) = loaded.as_rustybuzz() else {
+        let Some(face) = self.fonts.get(font_idx).and_then(|f| f.rb_face.as_ref()) else {
             return Vec::new();
         };
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
 
-        let features: Vec<Feature> = if self.config.ligatures {
-            vec![
-                Feature::new(Tag::from_bytes(b"calt"), 1, ..),
-                Feature::new(Tag::from_bytes(b"clig"), 1, ..),
-                Feature::new(Tag::from_bytes(b"liga"), 1, ..),
-            ]
-        } else {
-            vec![
-                Feature::new(Tag::from_bytes(b"calt"), 0, ..),
-                Feature::new(Tag::from_bytes(b"clig"), 0, ..),
-                Feature::new(Tag::from_bytes(b"liga"), 0, ..),
-            ]
-        };
-
-        let glyph_buf = rustybuzz::shape(&face, &features, buf);
+        let glyph_buf = rustybuzz::shape(face, &self.features, buf);
         let infos = glyph_buf.glyph_infos();
         infos
             .iter()
@@ -489,8 +675,7 @@ impl FontEngine {
             return Some(entry);
         }
 
-        let loaded = self.fonts.get(font_idx)?.clone();
-        let font_ref = loaded.as_swash()?;
+        let font_ref = self.fonts.get(font_idx)?.as_swash()?;
         let ppem = self.ppem();
         let target_w = if wide {
             self.metrics.cell_width * 2
@@ -555,6 +740,7 @@ impl FontEngine {
                 if let Some(entry) = self.ensure_glyph(font_idx, sg.glyph_id, weight, false) {
                     if entry.width > 0 && entry.height > 0 {
                         out.push(DrawGlyph {
+                            cell_idx: i,
                             col: start_col + i,
                             row,
                             fg: [255, 255, 255],

@@ -27,7 +27,7 @@ mod tests {
         let theme = ThemePalette::dark(&AppearanceConfig::default());
         let snap = sess.snapshot(&theme, None, None);
 
-        let row0: Vec<_> = snap.cells.iter().filter(|c| c.row == 0).collect();
+        let row0: Vec<_> = snap.cells.iter().filter(|c| c.row == 0).cloned().collect();
         let glyphs = engine.shape_and_prepare_row(&row0);
         assert!(!glyphs.is_empty(), "expected shaped glyphs");
         assert!(engine.mono_atlas.dirty);
@@ -41,7 +41,7 @@ mod tests {
         let theme = ThemePalette::light(&AppearanceConfig::default());
         let snap = sess.snapshot(&theme, None, None);
 
-        let row1: Vec<_> = snap.cells.iter().filter(|c| c.row == 1).collect();
+        let row1: Vec<_> = snap.cells.iter().filter(|c| c.row == 1).cloned().collect();
         let glyphs = engine.shape_and_prepare_row(&row1);
         assert!(
             glyphs.iter().any(|g| g.col == 0 && g.entry.width > 0 && g.entry.height > 0),
