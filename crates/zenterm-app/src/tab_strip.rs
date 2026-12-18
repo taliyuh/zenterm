@@ -1007,6 +1007,7 @@ impl ZenTabStrip {
         let strip_clone = self.clone();
         self.tab_view.connect_selected_page_notify(move |_| {
             strip_clone.sync_selected();
+            strip_clone.reveal_selected();
         });
 
         let strip_clone = self.clone();
@@ -1040,6 +1041,43 @@ impl ZenTabStrip {
                 pill.button.remove_css_class("multi-selected");
             }
         }
+    }
+
+    /// Scrolls the strip just far enough to show the selected tab, once it
+    /// has been laid out. A drag scrolls the strip itself: leave it alone.
+    fn reveal_selected(&self) {
+        let strip = self.clone();
+        let frames = Cell::new(0u8);
+        self.scroller.add_tick_callback(move |_, _| {
+            if drag::peek_active_drag(|_| ()).is_some() {
+                return glib::ControlFlow::Break;
+            }
+            let bounds = strip.tab_view.selected_page().and_then(|sel| {
+                let pills = strip.pills.borrow();
+                // A tab not laid out yet reports a small box at a bogus x.
+                let pill = pills.iter().find(|p| p.page == sel && p.button.width() > 0)?;
+                pill.button.compute_bounds(&strip.row_box)
+            });
+            let Some(b) = bounds else {
+                // Not laid out yet: retry for a few frames, then give up.
+                frames.set(frames.get() + 1);
+                return if frames.get() < 10 {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                };
+            };
+            let hadj = strip.scroller.hadjustment();
+            let (left, right) = (b.x() as f64, (b.x() + b.width()) as f64);
+            let max = (hadj.upper() - hadj.page_size()).max(hadj.lower());
+            // A tab wider than the strip shows its start.
+            let next = hadj
+                .value()
+                .clamp((right - hadj.page_size()).min(left), left)
+                .clamp(hadj.lower(), max);
+            hadj.set_value(next);
+            glib::ControlFlow::Break
+        });
     }
 
     fn rebuild(&self) {
