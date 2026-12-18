@@ -54,25 +54,42 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 .zen-pane-card {
   border-radius: 8px;
   background-color: var(--zen-canvas);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.07),
-              0 1px 2px rgba(0, 0, 0, 0.05),
-              0 2px 8px rgba(0, 0, 0, 0.04);
+  box-shadow: none;
+  transition: opacity 120ms ease-out;
+}
+
+/* The pane being dragged to a new place */
+.zen-pane-card.drag-source {
+  opacity: 0.45;
 }
 
 .zen-pane-frame {
   border-radius: 8px;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.65);
-  transition: box-shadow 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.09);
+  transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.zen-pane-frame.focused {
-  box-shadow: inset 0 0 0 1px rgba(0, 122, 255, 0.16);
+/* Only in split tabs: one pane alone needs no focus ring. */
+.zen-pane-frame.multi.focused {
+  box-shadow: inset 0 0 0 1.5px rgba(0, 122, 255, 0.32);
 }
 
-.zen-pane-frame.bell {
+.zen-pane-frame.broadcast,
+.zen-pane-frame.multi.broadcast {
+  box-shadow: inset 0 0 0 1.5px rgba(201, 138, 46, 0.65);
+}
+
+.zen-pane-frame.bell,
+.zen-pane-frame.multi.bell {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16),
               inset 0 0 18px rgba(0, 0, 0, 0.05);
   transition: box-shadow 80ms linear;
+}
+
+/* Pane and tab drops draw their own preview; drop GTK's outline. */
+.zen-drop-host:drop(active) {
+  box-shadow: none;
+  outline: none;
 }
 
 .zen-tab-strip {
@@ -107,6 +124,13 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 
 .zen-tab.backdrop.selected {
   color: var(--zen-text-2);
+}
+
+.zen-tab.drop-merge-target,
+.zen-tab.multi-selected {
+  background-color: var(--zen-accent-subtle);
+  color: var(--zen-text-1);
+  box-shadow: inset 0 0 0 1.5px var(--zen-accent);
 }
 
 .zen-tab-branch {
@@ -208,12 +232,18 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 /* Split separators: 8px gap with subtle centered hover grip */
-paned.zen-split > separator {
+paned.zen-split > separator,
+paned.zen-split.horizontal > separator:dir(ltr),
+paned.zen-split.horizontal > separator:dir(rtl),
+paned.zen-split.vertical > separator {
   min-width: 8px;
   min-height: 8px;
+  margin: 0;
+  padding: 0;
   background-color: transparent;
   background-image: none;
   border: none;
+  box-shadow: none;
 }
 
 paned.zen-split.horizontal > separator:hover {
@@ -260,6 +290,62 @@ popover.zen-hover-card > contents {
 .zen-hover-err {
   font-size: 12px;
   color: #D70015;
+}
+
+.zen-hover-pane-row {
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--zen-text-2);
+}
+
+.zen-hover-pane-row:hover {
+  background-color: var(--zen-tab-hover);
+  color: var(--zen-text-1);
+}
+
+.zen-hover-pane-row.active {
+  background-color: var(--zen-accent-subtle);
+  color: var(--zen-text-1);
+  font-weight: 600;
+}
+
+/* Floating pane drag handle (multi-pane tabs only) */
+.zen-pane-handle {
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  background-color: var(--zen-elevated);
+  color: var(--zen-text-2);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08),
+              0 4px 12px rgba(0, 0, 0, 0.10);
+}
+
+.zen-pane-handle-grip {
+  font-size: 12px;
+  color: var(--zen-text-3);
+  margin-right: 2px;
+}
+
+.zen-pane-handle-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--zen-text-1);
+  margin-right: 2px;
+}
+
+.zen-pane-handle-btn {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--zen-text-2);
+  background: transparent;
+  box-shadow: none;
+}
+
+.zen-pane-handle-btn:hover {
+  background-color: var(--zen-tab-close-hover);
+  color: var(--zen-text-1);
 }
 
 /* Floating sheets & overlays */

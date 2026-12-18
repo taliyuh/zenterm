@@ -1,8 +1,9 @@
+use crate::drag;
 use crate::gl_loader::create_glow_context;
 use glow::HasContext;
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -11,6 +12,46 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Drops never leave a pane smaller than this.
+const MIN_PANE_COLS: f64 = 16.0;
+const MIN_PANE_ROWS: f64 = 4.0;
+/// Largest size (px) of the pane thumbnail shown while dragging.
+pub(crate) const DRAG_THUMB_MAX: (f64, f64) = (240.0, 160.0);
+/// How far (px) below-right of the pointer the thumbnail hangs.
+pub(crate) const DRAG_THUMB_OFFSET: i32 = 12;
+
+fn pane_drag_modifier_held(mods: gtk4::gdk::ModifierType, m: PaneDragModifier) -> bool {
+    use gtk4::gdk::ModifierType as M;
+    match m {
+        PaneDragModifier::Alt => mods.contains(M::ALT_MASK),
+        PaneDragModifier::CtrlShift => mods.contains(M::CONTROL_MASK | M::SHIFT_MASK),
+        PaneDragModifier::Super => mods.contains(M::SUPER_MASK),
+        PaneDragModifier::Off => false,
+    }
+}
+
+/// A small, rounded, still image of `card` to use as the drag icon. A still
+/// image keeps showing after the pane is hidden (when hovering a tab
+/// switches to it) and isn't redrawn on every terminal frame.
+fn drag_thumbnail(card: &gtk4::Box) -> Option<gtk4::gdk::Paintable> {
+    let (cw, ch) = (card.width() as f64, card.height() as f64);
+    if cw < 1.0 || ch < 1.0 {
+        return None;
+    }
+    let scale = (DRAG_THUMB_MAX.0 / cw).min(DRAG_THUMB_MAX.1 / ch).min(1.0);
+    let (tw, th) = ((cw * scale).round() as f32, (ch * scale).round() as f32);
+    let live = gtk4::WidgetPaintable::new(Some(card));
+    let snap = gtk4::Snapshot::new();
+    let bounds = gtk4::graphene::Rect::new(0.0, 0.0, tw, th);
+    snap.push_opacity(0.92);
+    snap.push_rounded_clip(&gtk4::gsk::RoundedRect::from_rect(bounds, 10.0));
+    snap.scale(scale as f32, scale as f32);
+    live.snapshot(&snap, cw, ch);
+    snap.pop();
+    snap.pop();
+    snap.to_paintable(Some(&gtk4::graphene::Size::new(tw, th)))
+}
 
 struct WeakPaneEntry {
     state: Weak<RefCell<PaneState>>,
@@ -21,7 +62,7 @@ struct WeakPaneEntry {
 thread_local! {
     static ACTIVE_PANES: RefCell<HashMap<u64, WeakPaneEntry>> = RefCell::new(HashMap::new());
 }
-use zenterm_config::{Config, ThemePalette};
+use zenterm_config::{Config, PaneDragModifier, ThemePalette};
 use zenterm_pty::{
     apply_shell_integration, inspect_foreground_pid, process_icon, ContextKind, ProcessContext,
     PtyHandle, PtyOutput, PtySpawnConfig,
@@ -73,6 +114,11 @@ impl Default for TabMeta {
     }
 }
 
+struct PaneHandleWidgets {
+    revealer: gtk4::Revealer,
+    title_lbl: gtk4::Label,
+}
+
 struct PaneState {
     session: TerminalSession,
     pty: PtyHandle,
@@ -116,6 +162,13 @@ struct PaneState {
     on_focus_requested: Option<Rc<dyn Fn()>>,
     on_hover_link: Option<Rc<dyn Fn(Option<(String, bool)>, f64)>>,
     on_paste_guard: Option<Rc<dyn Fn(String, PasteSafetyReport, String)>>,
+    on_begin_pane_drag: Option<Rc<dyn Fn() -> Option<(u64, gtk4::gdk::ContentProvider)>>>,
+    on_tear_out_pane: Option<Rc<dyn Fn()>>,
+    on_pop_out_to_tab: Option<Rc<dyn Fn()>>,
+    on_toggle_zoom: Option<Rc<dyn Fn()>>,
+    on_user_input: Option<Rc<dyn Fn(&[u8])>>,
+    handle_widgets: Option<PaneHandleWidgets>,
+    handle_hovered: bool,
 }
 
 #[derive(Clone)]
@@ -270,6 +323,13 @@ impl ZenPane {
             on_focus_requested: None,
             on_hover_link: None,
             on_paste_guard: None,
+            on_begin_pane_drag: None,
+            on_tear_out_pane: None,
+            on_pop_out_to_tab: None,
+            on_toggle_zoom: None,
+            on_user_input: None,
+            handle_widgets: None,
+            handle_hovered: false,
         }));
 
         let pane = Self {
@@ -328,6 +388,259 @@ impl ZenPane {
             (build_tab_meta(&st), meta_cb)
         };
         cb(meta);
+    }
+
+    pub fn set_on_user_input(&self, cb: Option<Rc<dyn Fn(&[u8])>>) {
+        self.state.borrow_mut().on_user_input = cb;
+    }
+
+    pub fn set_broadcast_style(&self, active: bool) {
+        if active {
+            self.frame.add_css_class("broadcast");
+        } else {
+            self.frame.remove_css_class("broadcast");
+        }
+    }
+
+    pub fn write_raw_input(&self, bytes: &[u8]) {
+        {
+            let mut st = self.state.borrow_mut();
+            let _ = st.pty.write_all(bytes);
+            st.session.scroll_to_bottom();
+            st.last_input_at = Instant::now();
+            st.cursor_blink_visible = true;
+        }
+        self.gl_area.queue_render();
+    }
+
+    pub fn set_pane_tile_callbacks<B, T, P, Z>(
+        &self,
+        on_begin_pane_drag: B,
+        on_tear_out_pane: T,
+        on_pop_out_to_tab: P,
+        on_toggle_zoom: Z,
+    ) where
+        B: Fn() -> Option<(u64, gtk4::gdk::ContentProvider)> + 'static,
+        T: Fn() + 'static,
+        P: Fn() + 'static,
+        Z: Fn() + 'static,
+    {
+        let mut st = self.state.borrow_mut();
+        st.on_begin_pane_drag = Some(Rc::new(on_begin_pane_drag));
+        st.on_tear_out_pane = Some(Rc::new(on_tear_out_pane));
+        st.on_pop_out_to_tab = Some(Rc::new(on_pop_out_to_tab));
+        st.on_toggle_zoom = Some(Rc::new(on_toggle_zoom));
+    }
+
+    pub fn set_multi_pane(&self, multi: bool) {
+        // The focus ring only tells panes apart: a lone pane doesn't get one.
+        if multi {
+            self.frame.add_css_class("multi");
+        } else {
+            self.frame.remove_css_class("multi");
+        }
+        if multi {
+            let needs_create = self.state.borrow().handle_widgets.is_none();
+            if !needs_create {
+                return;
+            }
+            let title = build_tab_meta(&self.state.borrow()).title;
+            let revealer = gtk4::Revealer::new();
+            revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
+            revealer.set_transition_duration(120);
+            revealer.set_halign(gtk4::Align::Center);
+            revealer.set_valign(gtk4::Align::Start);
+            revealer.set_margin_top(6);
+            revealer.set_reveal_child(false);
+            // Hidden, the handle must not take the pointer: the terminal
+            // underneath has to see it to reveal the handle.
+            revealer.set_can_target(false);
+            revealer.connect_reveal_child_notify(|r| r.set_can_target(r.reveals_child()));
+
+            let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            pill.add_css_class("zen-pane-handle");
+
+            let grip = gtk4::Label::new(Some("⠿"));
+            grip.add_css_class("zen-pane-handle-grip");
+
+            let title_lbl = gtk4::Label::new(Some(&title));
+            title_lbl.add_css_class("zen-pane-handle-title");
+            title_lbl.set_max_width_chars(20);
+            title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+            let zoom_btn = gtk4::Button::from_icon_name("view-fullscreen-symbolic");
+            zoom_btn.add_css_class("zen-pane-handle-btn");
+            zoom_btn.add_css_class("flat");
+            zoom_btn.set_focusable(false);
+            zoom_btn.set_focus_on_click(false);
+            zoom_btn.set_tooltip_text(Some("Zoom Pane"));
+            let state_z = Rc::clone(&self.state);
+            zoom_btn.connect_clicked(move |_| {
+                let (focus_cb, zoom_cb) = {
+                    let st = state_z.borrow();
+                    (st.on_focus_requested.clone(), st.on_toggle_zoom.clone())
+                };
+                if let Some(f) = focus_cb {
+                    f();
+                }
+                if let Some(z) = zoom_cb {
+                    z();
+                }
+            });
+
+            let pop_btn = gtk4::Button::from_icon_name("tab-new-symbolic");
+            pop_btn.add_css_class("zen-pane-handle-btn");
+            pop_btn.add_css_class("flat");
+            pop_btn.set_focusable(false);
+            pop_btn.set_focus_on_click(false);
+            pop_btn.set_tooltip_text(Some("Pop Out to New Tab"));
+            let state_p = Rc::clone(&self.state);
+            pop_btn.connect_clicked(move |_| {
+                let cb = state_p.borrow().on_pop_out_to_tab.clone();
+                if let Some(c) = cb {
+                    c();
+                }
+            });
+
+            let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+            close_btn.add_css_class("zen-pane-handle-btn");
+            close_btn.add_css_class("flat");
+            close_btn.set_focusable(false);
+            close_btn.set_focus_on_click(false);
+            close_btn.set_tooltip_text(Some("Close Pane"));
+            let state_c = Rc::clone(&self.state);
+            close_btn.connect_clicked(move |_| {
+                let cb = state_c.borrow().on_close_requested.clone();
+                if let Some(c) = cb {
+                    c();
+                }
+            });
+
+            pill.append(&grip);
+            pill.append(&title_lbl);
+            pill.append(&zoom_btn);
+            pill.append(&pop_btn);
+            pill.append(&close_btn);
+
+            self.attach_pane_drag_source(&pill, false);
+
+            let hover_ctrl = gtk4::EventControllerMotion::new();
+            let state_h1 = Rc::clone(&self.state);
+            let rev_w1 = revealer.downgrade();
+            hover_ctrl.connect_enter(move |_, _, _| {
+                state_h1.borrow_mut().handle_hovered = true;
+                if let Some(r) = rev_w1.upgrade() {
+                    r.set_reveal_child(true);
+                }
+            });
+            let state_h2 = Rc::clone(&self.state);
+            hover_ctrl.connect_leave(move |_| {
+                state_h2.borrow_mut().handle_hovered = false;
+            });
+            pill.add_controller(hover_ctrl);
+
+            revealer.set_child(Some(&pill));
+            {
+                let mut st = self.state.borrow_mut();
+                st.handle_widgets = Some(PaneHandleWidgets {
+                    revealer: revealer.clone(),
+                    title_lbl,
+                });
+            }
+            self.root.add_overlay(&revealer);
+        } else {
+            let old = {
+                let mut st = self.state.borrow_mut();
+                st.handle_hovered = false;
+                st.handle_widgets.take()
+            };
+            if let Some(hw) = old {
+                self.root.remove_overlay(&hw.revealer);
+            }
+        }
+    }
+
+    fn attach_pane_drag_source(&self, widget: &impl IsA<gtk4::Widget>, require_modifier: bool) {
+        let drag_src = gtk4::DragSource::new();
+        drag_src.set_actions(gtk4::gdk::DragAction::MOVE);
+        let active_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+
+        let state_prep = Rc::clone(&self.state);
+        let active_prep = Rc::clone(&active_id);
+        drag_src.connect_prepare(move |src, _, _| {
+            if require_modifier {
+                let m = state_prep.borrow().config.terminal.pane_drag_modifier;
+                if !pane_drag_modifier_held(src.current_event_state(), m) {
+                    return None;
+                }
+            }
+            let cb = state_prep.borrow().on_begin_pane_drag.clone()?;
+            let (id, content) = cb()?;
+            active_prep.set(Some(id));
+            Some(content)
+        });
+
+        let card_weak = self.card.downgrade();
+        drag_src.connect_drag_begin(move |src, _| {
+            let Some(card) = card_weak.upgrade() else {
+                return;
+            };
+            if let Some(thumb) = drag_thumbnail(&card) {
+                // Hang the thumbnail below-right of the pointer so the drop
+                // preview under the pointer stays visible.
+                src.set_icon(Some(&thumb), -DRAG_THUMB_OFFSET, -DRAG_THUMB_OFFSET);
+            }
+            // Dim the pane being moved (after taking the thumbnail).
+            card.add_css_class("drag-source");
+        });
+
+        let state_cancel = Rc::clone(&self.state);
+        let active_cancel = Rc::clone(&active_id);
+        drag_src.connect_drag_cancel(move |_, _, reason| {
+            if reason == gtk4::gdk::DragCancelReason::NoTarget {
+                if let Some(id) = active_cancel.take() {
+                    drag::cancel_drag(id);
+                }
+                let cb = state_cancel.borrow().on_tear_out_pane.clone();
+                if let Some(c) = cb {
+                    // Move the pane once the drag has finished: doing it now
+                    // would destroy the handle this drag started from.
+                    glib::idle_add_local_once(move || c());
+                    return true;
+                }
+            }
+            false
+        });
+
+        let active_end = Rc::clone(&active_id);
+        let card_end = self.card.downgrade();
+        drag_src.connect_drag_end(move |_, _, _| {
+            if let Some(card) = card_end.upgrade() {
+                card.remove_css_class("drag-source");
+            }
+            if let Some(id) = active_end.take() {
+                drag::cancel_drag(id);
+            }
+        });
+
+        widget.add_controller(drag_src);
+    }
+
+    /// Cell size in logical px.
+    pub fn cell_size(&self) -> (f64, f64) {
+        let st = self.state.borrow();
+        let scale = self.gl_area.scale_factor().max(1) as f64;
+        let m = st.fonts.borrow().metrics();
+        (m.cell_width as f64 / scale, m.cell_height as f64 / scale)
+    }
+
+    /// Smallest size (logical px) a drop may shrink a pane to.
+    pub fn min_drop_size(&self) -> (f64, f64) {
+        let (cw, ch) = self.cell_size();
+        let st = self.state.borrow();
+        let pad_x = st.config.terminal.padding_x as f64 * 2.0;
+        let pad_y = st.config.terminal.padding_y as f64 * 2.0;
+        (MIN_PANE_COLS * cw + pad_x, MIN_PANE_ROWS * ch + pad_y)
     }
 
     pub fn set_pane_focused(&self, focused: bool) {
@@ -406,15 +719,19 @@ impl ZenPane {
     }
 
     pub fn write_paste_text(&self, text: &str) {
-        {
+        let (payload, cb) = {
             let mut st = self.state.borrow_mut();
             let payload = st.session.format_paste_for_pty(text);
             let _ = st.pty.write_all(&payload);
             st.session.scroll_to_bottom();
             st.last_input_at = Instant::now();
             st.cursor_blink_visible = true;
-        }
+            (payload, st.on_user_input.clone())
+        };
         self.gl_area.queue_render();
+        if let Some(cb) = cb {
+            cb(&payload);
+        }
     }
 
     pub fn send_text_as_keystrokes(&self, text: &str) {
@@ -568,7 +885,6 @@ impl ZenPane {
             return;
         };
         let state_rc = Rc::clone(&self.state);
-        let gl_weak = self.gl_area.downgrade();
         let pane_clone = self.clone();
         display
             .clipboard()
@@ -583,17 +899,7 @@ impl ZenPane {
                         return;
                     }
                 }
-                {
-                    let mut st = state_rc.borrow_mut();
-                    let payload = st.session.format_paste_for_pty(&text);
-                    let _ = st.pty.write_all(&payload);
-                    st.session.scroll_to_bottom();
-                    st.last_input_at = Instant::now();
-                    st.cursor_blink_visible = true;
-                }
-                if let Some(gl) = gl_weak.upgrade() {
-                    gl.queue_render();
-                }
+                pane_clone.write_paste_text(&text);
             });
     }
 
@@ -678,7 +984,12 @@ impl ZenPane {
         self.gl_area.connect_map(move |_| {
             let p = pane_for_map.clone();
             glib::idle_add_local_once(move || {
-                p.grab_terminal_focus();
+                // Every pane of a tab maps when the tab is shown or its
+                // layout is rebuilt; only the tab's active pane takes focus.
+                let active = p.state.borrow().is_focused;
+                if active && p.gl_area.is_mapped() {
+                    p.grab_terminal_focus();
+                }
             });
         });
 
@@ -924,14 +1235,8 @@ impl ZenPane {
         let state_rc = Rc::clone(&self.state);
         let gl_weak = self.gl_area.downgrade();
         im.connect_commit(move |_, text| {
-            let mut st = state_rc.borrow_mut();
-            let _ = st.pty.write_all(text.as_bytes());
-            st.session.scroll_to_bottom();
-            st.last_input_at = Instant::now();
-            st.cursor_blink_visible = true;
-            if let Some(gl) = gl_weak.upgrade() {
-                gl.queue_render();
-            }
+            let bytes = text.as_bytes();
+            write_user_bytes(&state_rc, &gl_weak, bytes);
         });
 
         let focus_ctrl = gtk4::EventControllerFocus::new();
@@ -940,11 +1245,17 @@ impl ZenPane {
         let gl_weak = self.gl_area.downgrade();
         focus_ctrl.connect_enter(move |_| {
             im_enter.focus_in();
-            {
+            let focus_cb = {
                 let mut st = state_rc.borrow_mut();
                 st.is_focused = true;
                 st.last_input_at = Instant::now();
                 st.cursor_blink_visible = true;
+                st.on_focus_requested.clone()
+            };
+            // Keep the tab's active pane in step with keyboard focus,
+            // however the focus got here.
+            if let Some(cb) = focus_cb {
+                cb();
             }
             if let Some(gl) = gl_weak.upgrade() {
                 gl.queue_render();
@@ -972,7 +1283,6 @@ impl ZenPane {
                 return glib::Propagation::Proceed;
             }
             if mods.alt
-                && !mods.shift
                 && matches!(
                     keyval,
                     gtk4::gdk::Key::Left
@@ -1003,15 +1313,9 @@ impl ZenPane {
             }
 
             if let Some(term_key) = gdk_to_term_key(keyval) {
-                let mut st = state_rc.borrow_mut();
-                if let Some(bytes) = st.session.encode_key(term_key, mods) {
-                    let _ = st.pty.write_all(&bytes);
-                    st.session.scroll_to_bottom();
-                    st.last_input_at = Instant::now();
-                    st.cursor_blink_visible = true;
-                    if let Some(gl) = gl_weak.upgrade() {
-                        gl.queue_render();
-                    }
+                let encoded = state_rc.borrow_mut().session.encode_key(term_key, mods);
+                if let Some(bytes) = encoded {
+                    write_user_bytes(&state_rc, &gl_weak, &bytes);
                     return glib::Propagation::Stop;
                 }
             }
@@ -1046,6 +1350,10 @@ impl ZenPane {
             }
             pane_clone.grab_terminal_focus();
             let mods = gesture.current_event_state();
+            let drag_mod = state_rc.borrow().config.terminal.pane_drag_modifier;
+            if pane_drag_modifier_held(mods, drag_mod) {
+                return;
+            }
             let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
             let Some((col, row)) = pane_clone.pixel_to_cell(x, y) else {
                 return;
@@ -1079,6 +1387,10 @@ impl ZenPane {
         let gl_weak = self.gl_area.downgrade();
         let pane_clone = self.clone();
         drag_sel.connect_drag_update(move |gesture, dx, dy| {
+            let drag_mod = state_rc.borrow().config.terminal.pane_drag_modifier;
+            if pane_drag_modifier_held(gesture.current_event_state(), drag_mod) {
+                return;
+            }
             let Some((sx, sy)) = gesture.start_point() else {
                 return;
             };
@@ -1090,6 +1402,9 @@ impl ZenPane {
             }
         });
         self.gl_area.add_controller(drag_sel);
+
+        // Modifier+drag (Alt by default) anywhere on a pane moves it
+        self.attach_pane_drag_source(&self.gl_area, true);
 
         // Right-click native PopoverMenu
         let right_click = gtk4::GestureClick::new();
@@ -1113,6 +1428,12 @@ impl ZenPane {
             sec_split.append(Some("Split Right"), Some("win.split-horizontal"));
             sec_split.append(Some("Split Down"), Some("win.split-vertical"));
             sec_split.append(Some("Zoom Pane"), Some("win.toggle-zoom"));
+            sec_split.append(Some("Pop Out to New Tab"), Some("win.break-pane-to-tab"));
+            sec_split.append(Some("Pop Out to New Window"), Some("win.break-pane-to-window"));
+            sec_split.append(Some("Rotate Split"), Some("win.rotate-split"));
+            sec_split.append(Some("Equalize Splits"), Some("win.equalize-splits"));
+            sec_split.append(Some("Unsplit All Panes"), Some("win.unsplit-tab"));
+            sec_split.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
             menu.append_section(None, &sec_split);
 
             let sec_tools = gtk4::gio::Menu::new();
@@ -1129,6 +1450,9 @@ impl ZenPane {
             pop.set_parent(&pane_clone.gl_area);
             pop.set_has_arrow(false);
             pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            pop.connect_closed(|p| {
+                p.unparent();
+            });
             pop.popup();
         });
         self.gl_area.add_controller(right_click);
@@ -1146,13 +1470,26 @@ impl ZenPane {
                 .and_then(|(c, r)| state_rc.borrow().session.hyperlink_at(c, r));
             let width = pane_clone.gl_area.width().max(1) as f64;
             let rel_x = x / width;
-            let (changed, hover_cb) = {
+            let (changed, hover_cb, handle_rev, show_handle) = {
                 let mut st = state_rc.borrow_mut();
                 let changed = st.hovered_link != link || st.ctrl_held != is_ctrl;
                 st.hovered_link = link.clone();
                 st.ctrl_held = is_ctrl;
-                (changed, st.on_hover_link.clone())
+                let (hr, sh) = if let Some(hw) = &st.handle_widgets {
+                    let show = y <= 34.0 || st.handle_hovered;
+                    if hw.revealer.reveals_child() != show {
+                        (Some(hw.revealer.clone()), show)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+                (changed, st.on_hover_link.clone(), hr, sh)
             };
+            if let Some(rev) = handle_rev {
+                rev.set_reveal_child(show_handle);
+            }
             if let Some(gl) = gl_weak.upgrade() {
                 if link.is_some() && is_ctrl {
                     gl.set_cursor_from_name(Some("pointer"));
@@ -1171,14 +1508,26 @@ impl ZenPane {
         });
         let state_rc = Rc::clone(&self.state);
         motion.connect_leave(move |_| {
-            let hover_cb = {
+            let (hover_cb, hide_rev) = {
                 let mut st = state_rc.borrow_mut();
-                if st.hovered_link.take().is_some() {
+                let cb = if st.hovered_link.take().is_some() {
                     st.on_hover_link.clone()
                 } else {
                     None
-                }
+                };
+                let hr = if !st.handle_hovered {
+                    st.handle_widgets
+                        .as_ref()
+                        .filter(|hw| hw.revealer.reveals_child())
+                        .map(|hw| hw.revealer.clone())
+                } else {
+                    None
+                };
+                (cb, hr)
             };
+            if let Some(rev) = hide_rev {
+                rev.set_reveal_child(false);
+            }
             if let Some(cb) = hover_cb {
                 cb(None, 0.5);
             }
@@ -1483,7 +1832,13 @@ fn drain_pane_by_id(pane_id: u64) {
     if meta_dirty {
         let (meta, cb) = {
             let st = state_rc.borrow();
-            (build_tab_meta(&st), st.on_meta_changed.clone())
+            let meta = build_tab_meta(&st);
+            if let Some(hw) = &st.handle_widgets {
+                if hw.title_lbl.text() != meta.title {
+                    hw.title_lbl.set_text(&meta.title);
+                }
+            }
+            (meta, st.on_meta_changed.clone())
         };
         if let Some(cb) = cb {
             cb(meta);
@@ -1563,6 +1918,27 @@ fn build_tab_meta(st: &PaneState) -> TabMeta {
         last_exit_code: st.last_exit_code,
         progress: st.progress,
         has_bell: st.has_unseen_bell,
+    }
+}
+
+fn write_user_bytes(
+    state_rc: &Rc<RefCell<PaneState>>,
+    gl_weak: &glib::WeakRef<gtk4::GLArea>,
+    bytes: &[u8],
+) {
+    let cb = {
+        let mut st = state_rc.borrow_mut();
+        let _ = st.pty.write_all(bytes);
+        st.session.scroll_to_bottom();
+        st.last_input_at = Instant::now();
+        st.cursor_blink_visible = true;
+        st.on_user_input.clone()
+    };
+    if let Some(gl) = gl_weak.upgrade() {
+        gl.queue_render();
+    }
+    if let Some(cb) = cb {
+        cb(bytes);
     }
 }
 

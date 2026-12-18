@@ -1,6 +1,6 @@
 use crate::session_store::{clear_session, load_session, save_session, SavedSession, SavedWindow};
 use crate::settings::open_settings_window;
-use crate::window::ZenWindow;
+use crate::window::{SpawnWindowSource, ZenWindow};
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -423,7 +423,7 @@ fn create_window(
         app,
         config,
         is_dark,
-        move |src_view, page, w, h| {
+        move |source, w, h| {
             let dark = adw::StyleManager::default().is_dark();
             let latest = cfg_mgr_cb.lock().unwrap().config().clone();
             let new_zw = create_window(
@@ -437,9 +437,25 @@ fn create_window(
                 standalone,
             );
             new_zw.window.set_default_size(w.max(600), h.max(400));
-            src_view.transfer_page(&page, &new_zw.tab_view, 0);
-            new_zw.tab_view.set_selected_page(&page);
+            match source {
+                SpawnWindowSource::TransferTab {
+                    source_view,
+                    page,
+                    tree,
+                } => {
+                    source_view.transfer_page(&page, &new_zw.tab_view, 0);
+                    new_zw.adopt_tree_page(&page, tree);
+                    new_zw.tab_view.set_selected_page(&page);
+                }
+                SpawnWindowSource::Tree(tree) => {
+                    new_zw.spawn_tab_from_tree(tree, Some(0));
+                }
+            }
             new_zw.window.present();
+            let zw_focus = new_zw.clone();
+            glib::idle_add_local_once(move || {
+                zw_focus.focus_active_pane();
+            });
         },
         move |parent_win| {
             let app_upd = app_set.clone();
@@ -553,6 +569,17 @@ fn register_app_accels(app: &adw::Application) {
     app.set_accels_for_action("win.resize-right", &["<Ctrl><Alt>Right"]);
     app.set_accels_for_action("win.resize-up", &["<Ctrl><Alt>Up"]);
     app.set_accels_for_action("win.resize-down", &["<Ctrl><Alt>Down"]);
+    app.set_accels_for_action("win.swap-left", &["<Alt><Shift>Left"]);
+    app.set_accels_for_action("win.swap-right", &["<Alt><Shift>Right"]);
+    app.set_accels_for_action("win.swap-up", &["<Alt><Shift>Up"]);
+    app.set_accels_for_action("win.swap-down", &["<Alt><Shift>Down"]);
+    app.set_accels_for_action("win.break-pane-to-tab", &["<Ctrl><Shift>b"]);
+    app.set_accels_for_action("win.join-tab-picker", &["<Ctrl><Shift>j"]);
+    app.set_accels_for_action("win.tile-selected-tabs", &["<Ctrl><Shift>g"]);
+    app.set_accels_for_action("win.equalize-splits", &["<Ctrl><Shift>equal", "<Ctrl><Shift>plus"]);
+    app.set_accels_for_action("win.rotate-split", &["<Ctrl><Shift>k"]);
+    app.set_accels_for_action("win.cycle-layout", &["<Ctrl><Shift>l"]);
+    app.set_accels_for_action("win.toggle-broadcast", &["<Ctrl><Shift>i"]);
     app.set_accels_for_action("win.prev-prompt", &["<Ctrl><Shift>Up"]);
     app.set_accels_for_action("win.next-prompt", &["<Ctrl><Shift>Down"]);
     app.set_accels_for_action("win.command-palette", &["<Ctrl><Shift>p"]);

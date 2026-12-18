@@ -4,7 +4,7 @@ use libadwaita::prelude::*;
 use std::sync::{Arc, Mutex};
 use zenterm_config::{
     ColorScheme, Config, ConfigManager, ContextTint, CursorStyleConfig, Density, LightCanvas,
-    Osc52Policy, PasteGuardMode,
+    Osc52Policy, PaneDragModifier, PasteGuardMode,
 };
 
 pub fn open_settings_window<F, O>(
@@ -521,6 +521,30 @@ where
         {
             let ae = apply_edit.clone();
             move |on| ae(&["terminal", "auto_shell_integration"], toml_edit::value(on))
+        },
+    ));
+
+    grp.add(&make_combo(
+        "Pane Drag Key",
+        "Hold while dragging in a terminal to move its pane instead of selecting",
+        &["Alt", "Ctrl+Shift", "Super", "Off (handle only)"],
+        match cfg.terminal.pane_drag_modifier {
+            PaneDragModifier::Alt => 0,
+            PaneDragModifier::CtrlShift => 1,
+            PaneDragModifier::Super => 2,
+            PaneDragModifier::Off => 3,
+        },
+        {
+            let ae = apply_edit.clone();
+            move |idx| {
+                let v = match idx {
+                    1 => "ctrl_shift",
+                    2 => "super",
+                    3 => "off",
+                    _ => "alt",
+                };
+                ae(&["terminal", "pane_drag_modifier"], toml_edit::value(v));
+            }
         },
     ));
 

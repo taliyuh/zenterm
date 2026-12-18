@@ -215,6 +215,21 @@ pub struct TerminalConfig {
     /// Show how long a command took, next to the following prompt, when it
     /// ran at least this many seconds (needs shell integration). 0 = off.
     pub command_duration_threshold_secs: u64,
+    /// Key that, held while dragging inside a terminal, moves the pane
+    /// instead of selecting text. The handle at the top of a pane in a
+    /// split tab always works.
+    pub pane_drag_modifier: PaneDragModifier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneDragModifier {
+    #[default]
+    Alt,
+    CtrlShift,
+    Super,
+    /// Only the pane handle moves panes.
+    Off,
 }
 
 impl Default for TerminalConfig {
@@ -230,6 +245,7 @@ impl Default for TerminalConfig {
             initial_cols: 120,
             initial_rows: 32,
             command_duration_threshold_secs: 3,
+            pane_drag_modifier: PaneDragModifier::Alt,
         }
     }
 }

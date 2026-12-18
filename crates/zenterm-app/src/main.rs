@@ -1,4 +1,5 @@
 mod app;
+mod drag;
 mod gl_loader;
 mod overlays;
 mod pane;
