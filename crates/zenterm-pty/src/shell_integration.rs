@@ -29,6 +29,15 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
     printf '\e]133;C\a'
   }
 
+  # Append a real ESC/BEL, so the check finds it on the next prompt; also
+  # accept a prompt that already spells the mark with a literal \e.
+  __zenterm_mark_ps1() {
+    case "${PS1:-}" in
+      *$'\e]133;B'* | *'\e]133;B'*) ;;
+      *) PS1="${PS1:-}"$'\\[\e]133;B\a\\]' ;;
+    esac
+  }
+
   __zenterm_precmd() {
     local ec=$?
     __zenterm_ready=0
@@ -44,7 +53,7 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
     # bash-preexec owns the DEBUG trap (used by WezTerm's integration,
     # starship, atuin, ...): register through its hooks instead of fighting it.
     preexec_functions+=(__zenterm_mark_exec)
-    precmd_functions+=(__zenterm_precmd)
+    precmd_functions+=(__zenterm_precmd __zenterm_mark_ps1)
   else
     # Only commands typed at the prompt count: the trap ignores everything run
     # from PROMPT_COMMAND (e.g. a prompt theme) until it has finished.
@@ -58,9 +67,9 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
       if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
         # bash >= 5.1 runs every element of a PROMPT_COMMAND array (systemd's
         # profile.d appends one): put ours first and the ready flag last.
-        PROMPT_COMMAND=(__zenterm_precmd "${PROMPT_COMMAND[@]}" '__zenterm_ready=1')
+        PROMPT_COMMAND=(__zenterm_precmd "${PROMPT_COMMAND[@]}" __zenterm_mark_ps1 '__zenterm_ready=1')
       else
-        PROMPT_COMMAND="__zenterm_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"$'\n''__zenterm_ready=1'
+        PROMPT_COMMAND="__zenterm_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND};__zenterm_mark_ps1"$'\n''__zenterm_ready=1'
       fi
     fi
     trap '[[ "$BASH_COMMAND" == "__zenterm_ready=1" ]] || __zenterm_preexec' DEBUG
@@ -94,6 +103,11 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
     fi
     printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD"
     printf '\e]133;A\a'
+    # zsh doesn't expand \e in a prompt: append a real ESC/BEL.
+    case "${PS1:-}" in
+      *$'\e]133;B'*) ;;
+      *) PS1="${PS1:-}"$'%{\e]133;B\a%}' ;;
+    esac
   }
 
   autoload -Uz add-zsh-hook
@@ -113,6 +127,13 @@ if status is-interactive; and not set -q ZENTERM_SHELL_INTEGRATION_LOADED
     printf '\e]133;D;%s\a' $ec
     printf '\e]7;file://%s%s\a' (hostname) "$PWD"
     printf '\e]133;A\a'
+    if functions -q fish_prompt; and not functions -q __zenterm_orig_fish_prompt
+      functions -c fish_prompt __zenterm_orig_fish_prompt
+      function fish_prompt
+        __zenterm_orig_fish_prompt
+        printf '\e]133;B\a'
+      end
+    end
   end
 end
 "#;
