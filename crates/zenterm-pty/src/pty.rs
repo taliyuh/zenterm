@@ -4,7 +4,7 @@ use rustix::io::{read as rustix_read, write as rustix_write, Errno};
 use rustix::process::{ioctl_tiocsctty, kill_process, setsid, Pid, Signal};
 use rustix::pty::{grantpt, ioctl_tiocgptpeer, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
-use rustix::termios::{tcgetpgrp, tcsetwinsize, Winsize};
+use rustix::termios::{tcgetattr, tcgetpgrp, tcsetwinsize, LocalModes, Winsize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
@@ -184,6 +184,18 @@ impl PtyHandle {
         tcgetpgrp(self.controller.as_fd())
             .ok()
             .map(|p| p.as_raw_nonzero().get())
+    }
+
+    /// Returns true when the PTY is in canonical no-echo mode (e.g. sudo/ssh/read -s
+    /// password prompts). Note that interactive line editors (Readline/ZLE/Fish)
+    /// disable both ICANON and ECHO and echo input themselves.
+    pub fn is_password_prompt(&self) -> bool {
+        tcgetattr(self.controller.as_fd())
+            .map(|t| {
+                t.local_modes.contains(LocalModes::ICANON)
+                    && !t.local_modes.contains(LocalModes::ECHO)
+            })
+            .unwrap_or(false)
     }
 
     pub fn child_pid(&self) -> u32 {

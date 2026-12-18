@@ -115,6 +115,9 @@ pub struct TerminalSession {
     note_marker_open: bool,
     next_note_id: u32,
     notes: HashMap<u32, (String, bool)>,
+    input_start: Option<(i32, usize)>,
+    at_prompt: bool,
+    last_executed_command: Option<String>,
 }
 
 impl TerminalSession {
@@ -151,6 +154,9 @@ impl TerminalSession {
             note_marker_open: false,
             next_note_id: 1,
             notes: HashMap::new(),
+            input_start: None,
+            at_prompt: false,
+            last_executed_command: None,
         }
     }
 
@@ -159,15 +165,22 @@ impl TerminalSession {
         self.duration_threshold = threshold;
     }
 
-    /// Tracks OSC 133 marks to time commands, and anchors a duration note to
-    /// the prompt that follows a long-running one.
+    /// Tracks OSC 133 marks to time commands, track prompt input boundaries,
+    /// and anchor a duration note to the prompt that follows a long-running one.
     fn on_prompt_mark(&mut self, mark: PromptMark) {
         match mark {
             PromptMark::CommandExecuted => {
                 self.close_note_marker();
+                if let Some(cmd) = self.extract_executed_command() {
+                    self.last_executed_command = Some(cmd);
+                }
+                self.at_prompt = false;
+                self.input_start = None;
                 self.command_started = Some(Instant::now());
             }
             PromptMark::CommandFinished { exit_code } => {
+                self.at_prompt = false;
+                self.input_start = None;
                 let Some(started) = self.command_started.take() else {
                     return;
                 };
@@ -191,6 +204,8 @@ impl TerminalSession {
                 self.pending_note = Some(id);
             }
             PromptMark::PromptStart => {
+                self.at_prompt = false;
+                self.input_start = None;
                 // Several integrations may each mark the same prompt (e.g.
                 // WezTerm's plus ours): only a new note replaces the marker.
                 if let Some(id) = self.pending_note.take() {
@@ -200,7 +215,11 @@ impl TerminalSession {
                     self.note_marker_open = true;
                 }
             }
-            PromptMark::CommandInputStart => {}
+            PromptMark::CommandInputStart => {
+                let pt = self.term.grid().cursor.point;
+                self.input_start = Some((pt.line.0, pt.column.0));
+                self.at_prompt = true;
+            }
         }
     }
 
@@ -320,6 +339,12 @@ impl TerminalSession {
             let min_line = self.term.topmost_line().0;
             self.zones.shift_lines(delta, min_line);
             self.images.shift_lines(delta, min_line);
+            if let Some((ref mut line, _)) = self.input_start {
+                *line -= delta;
+                if *line < min_line {
+                    self.input_start = None;
+                }
+            }
         }
         self.dirty = true;
     }
@@ -330,7 +355,142 @@ impl TerminalSession {
             rows: rows.max(2) as usize,
         };
         self.term.resize(dims);
+        self.input_start = None;
         self.dirty = true;
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn take_last_executed_command(&mut self) -> Option<String> {
+        self.last_executed_command.take()
+    }
+
+    /// Returns `(viewport_row, cursor_col, typed_input)` when actively at a shell
+    /// prompt on the live screen with the cursor at the end of typed input.
+    pub fn current_prompt_input(&self) -> Option<(usize, usize, String)> {
+        if !self.at_prompt || self.is_alt_screen() || self.term.grid().display_offset() != 0 {
+            return None;
+        }
+        let (start_line, start_col) = self.input_start?;
+        let grid = self.term.grid();
+        let rows = self.term.screen_lines();
+        let cols = self.term.columns();
+        let cur = grid.cursor.point;
+        let cur_line = cur.line.0;
+        let cur_col = cur.column.0;
+
+        if cur_line < 0 || (cur_line as usize) >= rows {
+            return None;
+        }
+        if start_line < self.term.topmost_line().0 {
+            return None;
+        }
+        if (cur_line, cur_col) <= (start_line, start_col) {
+            return None;
+        }
+
+        // Cursor must sit at the end of the typed line (no non-space text after it).
+        let cur_row = &grid[Line(cur_line)];
+        for c in cur_col..cols {
+            let cell = &cur_row[Column(c)];
+            if cell.c != ' '
+                && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                && !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                return None;
+            }
+        }
+        if cols > 0
+            && cur_row[Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+            && ((cur_line + 1) as usize) < rows
+        {
+            let next_row = &grid[Line(cur_line + 1)];
+            if (0..cols).any(|c| next_row[Column(c)].c != ' ') {
+                return None;
+            }
+        }
+
+        let mut typed = String::new();
+        for l in start_line..=cur_line {
+            let row = &grid[Line(l)];
+            let c0 = if l == start_line { start_col.min(cols) } else { 0 };
+            let c1 = if l == cur_line { cur_col.min(cols) } else { cols };
+            let mut seg = String::new();
+            for c in c0..c1 {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                seg.push(cell.c);
+            }
+            let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if l < cur_line && !wrapped {
+                typed.push_str(seg.trim_end_matches(' '));
+                typed.push('\n');
+            } else {
+                typed.push_str(&seg);
+            }
+        }
+
+        if typed.is_empty() || typed.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some((cur_line as usize, cur_col, typed))
+    }
+
+    fn extract_executed_command(&self) -> Option<String> {
+        let (start_line, start_col) = self.input_start?;
+        if self.is_alt_screen() || start_line < self.term.topmost_line().0 {
+            return None;
+        }
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let bottom = self.term.bottommost_line().0;
+        let cur_line = grid.cursor.point.line.0;
+        let mut end_line = cur_line.max(start_line).min(bottom);
+
+        while end_line + 1 <= bottom
+            && cols > 0
+            && grid[Line(end_line)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            end_line += 1;
+        }
+
+        let mut cmd = String::new();
+        for l in start_line..=end_line {
+            let row = &grid[Line(l)];
+            let c0 = if l == start_line { start_col.min(cols) } else { 0 };
+            let mut seg = String::with_capacity(cols.saturating_sub(c0));
+            for c in c0..cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                seg.push(cell.c);
+            }
+            let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if l < end_line && wrapped {
+                cmd.push_str(&seg);
+            } else {
+                cmd.push_str(seg.trim_end_matches(' '));
+                if l < end_line {
+                    cmd.push('\n');
+                }
+            }
+        }
+        let trimmed = cmd.trim_end();
+        if trimmed.is_empty() || trimmed.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(trimmed.to_string())
     }
 
     /// Number of scrollback lines currently held (cheap; no snapshot needed).

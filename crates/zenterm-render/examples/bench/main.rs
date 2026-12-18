@@ -136,6 +136,7 @@ fn render_state<'a>() -> PaneRenderState<'a> {
         hovered_link: None,
         ctrl_held: false,
         quick_select: None,
+        ghost_text: None,
     }
 }
 

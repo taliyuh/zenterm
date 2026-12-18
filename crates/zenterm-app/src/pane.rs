@@ -1,5 +1,6 @@
 use crate::drag;
 use crate::gl_loader::create_glow_context;
+use crate::history::{first_word_suffix, SharedHistory};
 use glow::HasContext;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -156,12 +157,16 @@ struct PaneState {
     search_matches: Vec<SearchMatch>,
     current_search_idx: Option<usize>,
     quick_select: Option<(Vec<QuickSelectMatch>, String)>,
+    history: SharedHistory,
+    ghost_suggestion: Option<(usize, usize, String)>,
+    pending_history_cmd: Option<(String, Option<PathBuf>)>,
     on_meta_changed: Option<Rc<dyn Fn(TabMeta)>>,
     on_hud: Option<Rc<dyn Fn(String)>>,
     on_close_requested: Option<Rc<dyn Fn()>>,
     on_focus_requested: Option<Rc<dyn Fn()>>,
     on_hover_link: Option<Rc<dyn Fn(Option<(String, bool)>, f64)>>,
     on_paste_guard: Option<Rc<dyn Fn(String, PasteSafetyReport, String)>>,
+    on_history_requested: Option<Rc<dyn Fn()>>,
     on_begin_pane_drag: Option<Rc<dyn Fn() -> Option<(u64, gtk4::gdk::ContentProvider)>>>,
     on_tear_out_pane: Option<Rc<dyn Fn()>>,
     on_pop_out_to_tab: Option<Rc<dyn Fn()>>,
@@ -188,6 +193,7 @@ impl ZenPane {
         is_dark: bool,
         cwd: Option<PathBuf>,
         program_override: Option<(PathBuf, Vec<String>)>,
+        history: SharedHistory,
     ) -> std::io::Result<Self> {
         let cols = config.terminal.initial_cols;
         let rows = config.terminal.initial_rows;
@@ -317,12 +323,16 @@ impl ZenPane {
             search_matches: Vec::new(),
             current_search_idx: None,
             quick_select: None,
+            history,
+            ghost_suggestion: None,
+            pending_history_cmd: None,
             on_meta_changed: None,
             on_hud: None,
             on_close_requested: None,
             on_focus_requested: None,
             on_hover_link: None,
             on_paste_guard: None,
+            on_history_requested: None,
             on_begin_pane_drag: None,
             on_tear_out_pane: None,
             on_pop_out_to_tab: None,
@@ -388,6 +398,10 @@ impl ZenPane {
             (build_tab_meta(&st), meta_cb)
         };
         cb(meta);
+    }
+
+    pub fn set_on_history_requested<F: Fn() + 'static>(&self, cb: F) {
+        self.state.borrow_mut().on_history_requested = Some(Rc::new(cb));
     }
 
     pub fn set_on_user_input(&self, cb: Option<Rc<dyn Fn(&[u8])>>) {
@@ -763,6 +777,14 @@ impl ZenPane {
         )
     }
 
+    pub fn current_ghost_text(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .ghost_suggestion
+            .as_ref()
+            .map(|(_, _, s)| s.clone())
+    }
+
     pub fn context_target_name(&self) -> String {
         let st = self.state.borrow();
         if let Some(c) = &st.proc_ctx.container {
@@ -826,6 +848,9 @@ impl ZenPane {
             st.session.set_command_duration_threshold(Duration::from_secs(
                 config.terminal.command_duration_threshold_secs,
             ));
+            if !config.terminal.inline_suggestions {
+                st.ghost_suggestion = None;
+            }
             let scale = self.gl_area.scale_factor() as f64;
             sync_fonts(&mut st, scale);
         }
@@ -1054,6 +1079,7 @@ impl ZenPane {
 
             let hovered = st.hovered_link.clone();
             let qs_owned = st.quick_select.clone();
+            let ghost_owned = st.ghost_suggestion.clone();
             let render_state = PaneRenderState {
                 is_focused: st.is_focused,
                 window_focused: st.window_focused,
@@ -1067,6 +1093,9 @@ impl ZenPane {
                 quick_select: qs_owned
                     .as_ref()
                     .map(|(m, p)| (m.as_slice(), p.as_str())),
+                ghost_text: ghost_owned
+                    .as_ref()
+                    .map(|(r, c, s)| (*r, *c, s.as_str())),
             };
 
             let PaneState {
@@ -1309,6 +1338,56 @@ impl ZenPane {
                         | gtk4::gdk::Key::comma
                 ) {
                     return glib::Propagation::Proceed;
+                }
+                if matches!(keyval, gtk4::gdk::Key::r | gtk4::gdk::Key::R) {
+                    let cb = {
+                        let st = state_rc.borrow();
+                        if !st.session.is_alt_screen() {
+                            st.on_history_requested.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(cb) = cb {
+                        cb();
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
+
+            if !mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && matches!(keyval, gtk4::gdk::Key::Right | gtk4::gdk::Key::End)
+            {
+                let taken = state_rc.borrow_mut().ghost_suggestion.take();
+                if let Some((_, _, suffix)) = taken {
+                    write_user_bytes(&state_rc, &gl_weak, suffix.as_bytes());
+                    return glib::Propagation::Stop;
+                }
+            }
+
+            if (mods.ctrl && !mods.alt && !mods.shift && keyval == gtk4::gdk::Key::Right)
+                || (mods.alt
+                    && !mods.ctrl
+                    && !mods.shift
+                    && matches!(keyval, gtk4::gdk::Key::f | gtk4::gdk::Key::F))
+            {
+                let chunk_opt = {
+                    let mut st = state_rc.borrow_mut();
+                    st.ghost_suggestion.take().map(|(row, col, suffix)| {
+                        let chunk = first_word_suffix(&suffix).to_string();
+                        let rest = &suffix[chunk.len()..];
+                        if !rest.is_empty() {
+                            st.ghost_suggestion =
+                                Some((row, col + chunk.chars().count(), rest.to_string()));
+                        }
+                        chunk
+                    })
+                };
+                if let Some(chunk) = chunk_opt {
+                    write_user_bytes(&state_rc, &gl_weak, chunk.as_bytes());
+                    return glib::Propagation::Stop;
                 }
             }
 
@@ -1749,11 +1828,24 @@ fn drain_pane_by_id(pane_id: u64) {
                             }
                             VtEvent::PromptMark(mark) => match mark {
                                 zenterm_vt::PromptMark::CommandExecuted => {
+                                    if !st.pty.is_password_prompt() {
+                                        if let Some(cmd) = st.session.take_last_executed_command() {
+                                            st.pending_history_cmd = Some((cmd, st.cwd.clone()));
+                                        }
+                                    }
+                                    st.ghost_suggestion = None;
                                     st.command_started_at = Some(Instant::now());
                                     st.last_command_duration = None;
                                     meta_dirty = true;
                                 }
                                 zenterm_vt::PromptMark::CommandFinished { exit_code } => {
+                                    if let Some((cmd, cmd_cwd)) = st.pending_history_cmd.take() {
+                                        st.history.borrow_mut().record(
+                                            &cmd,
+                                            cmd_cwd.as_deref(),
+                                            exit_code,
+                                        );
+                                    }
                                     st.last_command_duration =
                                         st.command_started_at.map(|t| t.elapsed());
                                     st.command_started_at = None;
@@ -1795,6 +1887,24 @@ fn drain_pane_by_id(pane_id: u64) {
         }
         for reply in pty_replies {
             let _ = st.pty.write_all(reply.as_bytes());
+        }
+        if got_data {
+            if st.config.terminal.inline_suggestions && !st.pty.is_password_prompt() {
+                st.ghost_suggestion = st.session.current_prompt_input().and_then(|(row, col, typed)| {
+                    let cwd_owned = st
+                        .cwd
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .map(str::to_owned);
+                    let suffix = st
+                        .history
+                        .borrow_mut()
+                        .suggest_inline(&typed, cwd_owned.as_deref())?;
+                    Some((row, col, suffix))
+                });
+            } else {
+                st.ghost_suggestion = None;
+            }
         }
     }
 

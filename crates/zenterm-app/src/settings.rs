@@ -524,6 +524,16 @@ where
         },
     ));
 
+    grp.add(&make_switch(
+        "Inline Command Suggestions",
+        "Show dimmed history ghost text at the prompt (→ to accept)",
+        cfg.terminal.inline_suggestions,
+        {
+            let ae = apply_edit.clone();
+            move |on| ae(&["terminal", "inline_suggestions"], toml_edit::value(on))
+        },
+    ));
+
     grp.add(&make_combo(
         "Pane Drag Key",
         "Hold while dragging in a terminal to move its pane instead of selecting",

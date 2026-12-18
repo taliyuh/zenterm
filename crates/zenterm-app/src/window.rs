@@ -1,7 +1,8 @@
 use crate::drag::{self, DragPayload, DropContext, DropZone, ViewportDropTarget};
+use crate::history::SharedHistory;
 use crate::overlays::{
-    container_spawn_command, CommandPalette, DockerPicker, PaletteItem, PasteGuardSheet,
-    QuickSelectState, SearchPill, UrlHoverPill,
+    container_spawn_command, CommandPalette, DockerPicker, HistoryOverlay, PaletteItem,
+    PasteGuardSheet, QuickSelectState, SearchPill, UrlHoverPill,
 };
 use crate::pane::{TabMeta, ZenPane, DRAG_THUMB_MAX, DRAG_THUMB_OFFSET};
 use crate::session_store::{SavedLeaf, SavedTab, SavedWindow};
@@ -41,10 +42,12 @@ pub struct ZenWindow {
     trees: Rc<RefCell<HashMap<usize, ZenSplitTree>>>,
     palette: CommandPalette,
     docker_picker: DockerPicker,
+    history_overlay: HistoryOverlay,
     search_pill: SearchPill,
     paste_guard: PasteGuardSheet,
     url_pill: UrlHoverPill,
     quick_select: Rc<RefCell<QuickSelectState>>,
+    history: SharedHistory,
     config: Rc<RefCell<Config>>,
     is_dark: Rc<RefCell<bool>>,
     on_spawn_window: Rc<RefCell<Option<Box<dyn Fn(SpawnWindowSource, i32, i32)>>>>,
@@ -56,6 +59,7 @@ impl ZenWindow {
         app: &adw::Application,
         config: Config,
         is_dark: bool,
+        history: SharedHistory,
         on_spawn_window: W,
         on_open_settings: S,
     ) -> Self
@@ -120,6 +124,7 @@ impl ZenWindow {
         menu_model.append_section(None, &s1);
         let s2 = gtk4::gio::Menu::new();
         s2.append(Some("Command Palette…"), Some("win.command-palette"));
+        s2.append(Some("Command History…"), Some("win.history-search"));
         s2.append(Some("Find…"), Some("win.find"));
         s2.append(Some("Split Right"), Some("win.split-horizontal"));
         s2.append(Some("Split Down"), Some("win.split-vertical"));
@@ -177,6 +182,7 @@ impl ZenWindow {
         let search_pill = SearchPill::new(&overlay);
         let palette = CommandPalette::new(&overlay);
         let docker_picker = DockerPicker::new(&overlay);
+        let history_overlay = HistoryOverlay::new(&overlay);
         let paste_guard = PasteGuardSheet::new(&overlay);
 
         // HUD pill overlay (bottom centre)
@@ -205,10 +211,12 @@ impl ZenWindow {
             trees: Rc::new(RefCell::new(HashMap::new())),
             palette,
             docker_picker,
+            history_overlay,
             search_pill,
             paste_guard,
             url_pill,
             quick_select: Rc::new(RefCell::new(QuickSelectState::default())),
+            history,
             config: Rc::new(RefCell::new(config)),
             is_dark: Rc::new(RefCell::new(is_dark)),
             on_spawn_window: Rc::new(RefCell::new(Some(Box::new(on_spawn_window)))),
@@ -241,7 +249,13 @@ impl ZenWindow {
         let cfg = self.config.borrow().clone();
         let dark = *self.is_dark.borrow();
         let inherited_cwd = cwd.or_else(|| self.active_pane().and_then(|p| p.cwd()));
-        let Ok(pane) = ZenPane::new(cfg, dark, inherited_cwd, program_override) else {
+        let Ok(pane) = ZenPane::new(
+            cfg,
+            dark,
+            inherited_cwd,
+            program_override,
+            Rc::clone(&self.history),
+        ) else {
             self.show_hud("Failed to spawn terminal PTY".to_string());
             return;
         };
@@ -289,11 +303,17 @@ impl ZenWindow {
                 .program
                 .as_ref()
                 .map(|p| (PathBuf::from(p), leaf.args.clone()));
-            let pane = ZenPane::new(cfg.clone(), dark, cwd.clone(), prog.clone())
-                .or_else(|_| {
-                    if prog.is_some() {
-                        ZenPane::new(cfg.clone(), dark, cwd, None)
-                    } else {
+            let pane = ZenPane::new(
+                cfg.clone(),
+                dark,
+                cwd.clone(),
+                prog.clone(),
+                Rc::clone(&self.history),
+            )
+            .or_else(|_| {
+                if prog.is_some() {
+                    ZenPane::new(cfg.clone(), dark, cwd, None, Rc::clone(&self.history))
+                } else {
                         Err(std::io::Error::new(
                             std::io::ErrorKind::Other,
                             "spawn failed",
@@ -333,7 +353,13 @@ impl ZenWindow {
         let cfg = self.config.borrow().clone();
         let dark = *self.is_dark.borrow();
         let inherited_cwd = tree.active_pane().and_then(|p| p.cwd());
-        let Ok(pane) = ZenPane::new(cfg, dark, inherited_cwd, program_override) else {
+        let Ok(pane) = ZenPane::new(
+            cfg,
+            dark,
+            inherited_cwd,
+            program_override,
+            Rc::clone(&self.history),
+        ) else {
             self.show_hud("Failed to spawn split PTY".to_string());
             return;
         };
@@ -563,6 +589,11 @@ impl ZenWindow {
         let zw_paste = self.clone();
         let pane_c4 = pane.clone();
 
+        let zw_hist = self.clone();
+        pane.set_on_history_requested(move || {
+            zw_hist.open_history_overlay();
+        });
+
         let zw_drag = self.clone();
         let page_weak_d = page.downgrade();
         let tree_d = tree.clone();
@@ -727,6 +758,7 @@ impl ZenWindow {
     pub fn any_overlay_open(&self) -> bool {
         self.palette.is_open()
             || self.docker_picker.is_open()
+            || self.history_overlay.is_open()
             || self.search_pill.container.is_visible()
             || self.paste_guard.scrim.is_visible()
     }
@@ -801,6 +833,7 @@ impl ZenWindow {
         };
 
         self.palette.set_on_close(restore.clone());
+        self.history_overlay.set_on_close(restore.clone());
         self.search_pill.set_on_close(restore.clone());
         self.paste_guard.set_on_close(restore.clone());
 
@@ -890,13 +923,27 @@ impl ZenWindow {
         self.window.add_controller(qs_ctrl);
     }
 
+    pub fn open_history_overlay(&self) {
+        if self.history_overlay.is_open() {
+            self.history_overlay.close();
+            return;
+        }
+        if let Some(pane) = self.active_pane() {
+            self.history_overlay.open(
+                Rc::clone(&self.history),
+                pane,
+                self.window.width(),
+            );
+        }
+    }
+
     pub fn open_command_palette(&self) {
         if self.palette.is_open() {
             self.palette.close();
             return;
         }
         let mut items = Vec::new();
-        let actions: [(&str, &str, &str); 25] = [
+        let actions: [(&str, &str, &str); 26] = [
             ("New Tab", "win.new-tab", "Ctrl+Shift+T"),
             ("New Window", "win.new-window", "Ctrl+Shift+N"),
             ("Move Tab to New Window", "win.move-tab-to-new-window", ""),
@@ -914,6 +961,7 @@ impl ZenWindow {
             ("Equalize Split Ratios", "win.equalize-splits", "Ctrl+Shift+="),
             ("Toggle Broadcast Input to Tab", "win.toggle-broadcast", "Ctrl+Shift+I"),
             ("Toggle Pane Zoom", "win.toggle-zoom", "Ctrl+Shift+Z"),
+            ("Search Command History", "win.history-search", "Ctrl+R"),
             ("Attach to Docker / Podman Container", "win.docker-picker", "Ctrl+Shift+D"),
             ("Find in Terminal", "win.find", "Ctrl+Shift+F"),
             ("QuickSelect Hints", "win.quick-select", "Ctrl+Shift+Space"),
@@ -1898,6 +1946,9 @@ impl ZenWindow {
 
         let zw = self.clone();
         add_action("command-palette", Box::new(move || zw.open_command_palette()));
+
+        let zw = self.clone();
+        add_action("history-search", Box::new(move || zw.open_history_overlay()));
 
         let zw = self.clone();
         add_action("docker-picker", Box::new(move || zw.open_docker_picker()));

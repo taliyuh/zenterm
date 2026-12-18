@@ -381,4 +381,40 @@ mod tests {
         assert!(!norm_cell.flags.inverse);
         assert!(norm_cell.default_bg);
     }
+
+    #[test]
+    fn prompt_input_tracking_and_executed_command_capture() {
+        let mut s = make_session();
+        s.feed(b"\x1b]133;A\x07~/repo $ \x1b]133;B\x07cargo t");
+        assert_eq!(s.current_prompt_input(), Some((0, 16, "cargo t".to_string())));
+
+        // Moving cursor back onto existing text must suppress ghost suggestion
+        s.feed(b"\x1b[D");
+        assert_eq!(s.current_prompt_input(), None);
+
+        // Moving back to end resumes tracking
+        s.feed(b"\x1b[Cest");
+        assert_eq!(
+            s.current_prompt_input(),
+            Some((0, 19, "cargo test".to_string()))
+        );
+
+        // Executing command via 133;C captures typed text and clears live prompt input
+        s.feed(b"\x1b]133;C\x07\r\nok\r\n");
+        assert_eq!(s.current_prompt_input(), None);
+        assert_eq!(
+            s.take_last_executed_command(),
+            Some("cargo test".to_string())
+        );
+
+        // Leading-space command is ignored (`ignorespace` privacy)
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07 secret-cmd");
+        assert_eq!(s.current_prompt_input(), None);
+        s.feed(b"\x1b]133;C\x07");
+        assert_eq!(s.take_last_executed_command(), None);
+
+        // Alt screen disables prompt input tracking
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[?1049h");
+        assert_eq!(s.current_prompt_input(), None);
+    }
 }

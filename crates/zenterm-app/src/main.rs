@@ -1,6 +1,7 @@
 mod app;
 mod drag;
 mod gl_loader;
+mod history;
 mod overlays;
 mod pane;
 mod session_store;

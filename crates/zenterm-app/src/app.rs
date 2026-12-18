@@ -1,3 +1,4 @@
+use crate::history::{HistoryStore, SharedHistory};
 use crate::session_store::{clear_session, load_session, save_session, SavedSession, SavedWindow};
 use crate::settings::open_settings_window;
 use crate::window::{SpawnWindowSource, ZenWindow};
@@ -40,6 +41,7 @@ pub fn run() -> glib::ExitCode {
     let windows: Rc<RefCell<Vec<ZenWindow>>> = Rc::new(RefCell::new(Vec::new()));
     let dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>> = Rc::new(RefCell::new(None));
     let last_saved_toml: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let history: SharedHistory = Rc::new(RefCell::new(HistoryStore::new(standalone)));
 
     let windows_startup = Rc::clone(&windows);
     let cfg_startup = Arc::clone(&cfg_mgr);
@@ -127,6 +129,7 @@ pub fn run() -> glib::ExitCode {
     let windows_cmd = Rc::clone(&windows);
     let dark_cell_cmd = Rc::clone(&dark_provider_cell);
     let last_saved_cmd = Rc::clone(&last_saved_toml);
+    let history_cmd = Rc::clone(&history);
 
     app.connect_command_line(move |app, cmdline| {
         let args: Vec<String> = cmdline
@@ -154,6 +157,7 @@ pub fn run() -> glib::ExitCode {
                     Arc::clone(&cfg_mgr_cmd),
                     Rc::clone(&dark_cell_cmd),
                     Rc::clone(&last_saved_cmd),
+                    Rc::clone(&history_cmd),
                     standalone,
                 ) {
                     return 0.into();
@@ -169,6 +173,7 @@ pub fn run() -> glib::ExitCode {
             Arc::clone(&cfg_mgr_cmd),
             Rc::clone(&dark_cell_cmd),
             Rc::clone(&last_saved_cmd),
+            Rc::clone(&history_cmd),
             standalone,
         );
         zw.spawn_tab(cwd, exec_cmd);
@@ -191,6 +196,7 @@ pub fn run() -> glib::ExitCode {
     let windows_act = Rc::clone(&windows);
     let dark_cell_act = Rc::clone(&dark_provider_cell);
     let last_saved_act = Rc::clone(&last_saved_toml);
+    let history_act = Rc::clone(&history);
     app.connect_activate(move |app| {
         let cfg = cfg_mgr_act.lock().unwrap().config().clone();
         let is_dark = adw::StyleManager::default().is_dark();
@@ -207,6 +213,7 @@ pub fn run() -> glib::ExitCode {
                     Arc::clone(&cfg_mgr_act),
                     Rc::clone(&dark_cell_act),
                     Rc::clone(&last_saved_act),
+                    Rc::clone(&history_act),
                     standalone,
                 ) {
                     return;
@@ -222,6 +229,7 @@ pub fn run() -> glib::ExitCode {
             Arc::clone(&cfg_mgr_act),
             Rc::clone(&dark_cell_act),
             Rc::clone(&last_saved_act),
+            Rc::clone(&history_act),
             standalone,
         );
         zw.spawn_tab(None, None);
@@ -355,6 +363,7 @@ fn restore_saved_session(
     cfg_mgr: Arc<Mutex<ConfigManager>>,
     dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>>,
     last_saved_toml: Rc<RefCell<Option<String>>>,
+    history: SharedHistory,
     standalone: bool,
 ) -> bool {
     let mut restored_any = false;
@@ -370,6 +379,7 @@ fn restore_saved_session(
             Arc::clone(&cfg_mgr),
             Rc::clone(&dark_provider_cell),
             Rc::clone(&last_saved_toml),
+            Rc::clone(&history),
             standalone,
         );
         zw.window
@@ -405,6 +415,7 @@ fn create_window(
     cfg_mgr: Arc<Mutex<ConfigManager>>,
     dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>>,
     last_saved_toml: Rc<RefCell<Option<String>>>,
+    history: SharedHistory,
     standalone: bool,
 ) -> ZenWindow {
     let app_clone = app.clone();
@@ -412,6 +423,7 @@ fn create_window(
     let cfg_mgr_cb = Arc::clone(&cfg_mgr);
     let dark_cb = Rc::clone(&dark_provider_cell);
     let last_saved_cb = Rc::clone(&last_saved_toml);
+    let history_cb = Rc::clone(&history);
 
     let app_set = app.clone();
     let windows_set = Rc::clone(&windows);
@@ -423,6 +435,7 @@ fn create_window(
         app,
         config,
         is_dark,
+        history,
         move |source, w, h| {
             let dark = adw::StyleManager::default().is_dark();
             let latest = cfg_mgr_cb.lock().unwrap().config().clone();
@@ -434,6 +447,7 @@ fn create_window(
                 Arc::clone(&cfg_mgr_cb),
                 Rc::clone(&dark_cb),
                 Rc::clone(&last_saved_cb),
+                Rc::clone(&history_cb),
                 standalone,
             );
             new_zw.window.set_default_size(w.max(600), h.max(400));
@@ -583,6 +597,7 @@ fn register_app_accels(app: &adw::Application) {
     app.set_accels_for_action("win.prev-prompt", &["<Ctrl><Shift>Up"]);
     app.set_accels_for_action("win.next-prompt", &["<Ctrl><Shift>Down"]);
     app.set_accels_for_action("win.command-palette", &["<Ctrl><Shift>p"]);
+    app.set_accels_for_action("win.history-search", &["<Ctrl><Shift>r"]);
     app.set_accels_for_action("win.docker-picker", &["<Ctrl><Shift>d"]);
     app.set_accels_for_action("win.find", &["<Ctrl><Shift>f"]);
     app.set_accels_for_action("win.quick-select", &["<Ctrl><Shift>space"]);
@@ -667,48 +682,57 @@ fn run_self_test(zw: ZenWindow, screenshot_path: Option<String>) {
             .unwrap_or(600);
 
         let zw2 = zw.clone();
+        let pane2 = pane.clone();
         glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
-            let (has_focus2, renderer_ok2, fb_size2, render_after, scrollback) =
-                pane.debug_stats();
-            let typed_present = scrollback.contains("ZENTERM_TYPING_WORKS");
-            println!(
-                "SELF_TEST_POST topbar_height={} has_focus={has_focus2} renderer={renderer_ok2} fb_size={fb_size2:?} render_after={render_after} typed_present={typed_present}",
-                zw2.topbar_height()
-            );
+            pane2.send_text_as_keystrokes("echo ZENTERM_TY");
+            let zw3 = zw2.clone();
+            let pane3 = pane2.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                let (has_focus2, renderer_ok2, fb_size2, render_after, scrollback) =
+                    pane3.debug_stats();
+                let ghost = pane3.current_ghost_text();
+                let typed_present = scrollback.contains("ZENTERM_TYPING_WORKS");
+                let ghost_ok = ghost.as_deref().is_some_and(|s| s.contains("PING_WORKS"));
+                println!(
+                    "SELF_TEST_POST topbar_height={} has_focus={has_focus2} renderer={renderer_ok2} fb_size={fb_size2:?} render_after={render_after} typed_present={typed_present} ghost_text={ghost:?}",
+                    zw3.topbar_height()
+                );
 
-            if let Some(path) = screenshot_path {
-                let w = zw2.window.width().max(1) as f64;
-                let h = zw2.window.height().max(1) as f64;
-                let paintable = gtk4::WidgetPaintable::new(Some(&zw2.window));
-                let snap = gtk4::Snapshot::new();
-                paintable.snapshot(&snap, w, h);
-                if let Some(node) = snap.to_node() {
-                    if let Some(renderer) = zw2.window.renderer() {
-                        let rect = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-                        let tex = renderer.render_texture(&node, Some(&rect));
-                        let _ = tex.save_to_png(&path);
-                        println!("SELF_TEST_PNG={path}");
+                if let Some(path) = screenshot_path {
+                    let w = zw3.window.width().max(1) as f64;
+                    let h = zw3.window.height().max(1) as f64;
+                    let paintable = gtk4::WidgetPaintable::new(Some(&zw3.window));
+                    let snap = gtk4::Snapshot::new();
+                    paintable.snapshot(&snap, w, h);
+                    if let Some(node) = snap.to_node() {
+                        if let Some(renderer) = zw3.window.renderer() {
+                            let rect = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                            let tex = renderer.render_texture(&node, Some(&rect));
+                            let _ = tex.save_to_png(&path);
+                            println!("SELF_TEST_PNG={path}");
+                        }
                     }
+                    let _ = gsk::Renderer::for_surface;
                 }
-                let _ = gsk::Renderer::for_surface;
-            }
 
-            let ok = zw2.topbar_height() <= 40
-                && has_focus2
-                && renderer_ok2
-                && fb_size2.0 > 0
-                && fb_size2.1 > 0
-                && render_after > render_before
-                && typed_present;
+                let ok = zw3.topbar_height() <= 40
+                    && has_focus2
+                    && renderer_ok2
+                    && fb_size2.0 > 0
+                    && fb_size2.1 > 0
+                    && render_after > render_before
+                    && typed_present
+                    && ghost_ok;
 
-            zw2.window.close();
-            if ok {
-                println!("SELF_TEST_OK");
-                std::process::exit(0);
-            } else {
-                eprintln!("SELF_TEST_FAIL scrollback={scrollback:?}");
-                std::process::exit(3);
-            }
+                zw3.window.close();
+                if ok {
+                    println!("SELF_TEST_OK");
+                    std::process::exit(0);
+                } else {
+                    eprintln!("SELF_TEST_FAIL scrollback={scrollback:?} ghost={ghost:?}");
+                    std::process::exit(3);
+                }
+            });
         });
     });
 }

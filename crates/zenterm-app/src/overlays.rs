@@ -1,3 +1,4 @@
+use crate::history::{format_relative_age, HistorySearchHit, SharedHistory};
 use crate::pane::ZenPane;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -1463,4 +1464,392 @@ fn highlight_markup(text: &str, match_indices: &[u32]) -> String {
         }
     }
     out
+}
+
+// ============================================================================
+// Smart Command History Overlay (Ctrl+R / Ctrl+Shift+R)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct HistoryOverlay {
+    pub scrim: gtk4::Box,
+    sheet: gtk4::Box,
+    entry: gtk4::Entry,
+    scope_btn: gtk4::Button,
+    list_box: gtk4::Box,
+    history: Rc<RefCell<Option<SharedHistory>>>,
+    target_pane: Rc<RefCell<Option<ZenPane>>>,
+    cwd_only: Rc<RefCell<bool>>,
+    hits: Rc<RefCell<Vec<HistorySearchHit>>>,
+    selected_idx: Rc<RefCell<usize>>,
+    last_pointer: Rc<RefCell<(f64, f64)>>,
+    on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+}
+
+impl HistoryOverlay {
+    pub fn new(overlay: &gtk4::Overlay) -> Self {
+        let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        scrim.add_css_class("zen-scrim");
+        scrim.set_hexpand(true);
+        scrim.set_vexpand(true);
+        scrim.set_visible(false);
+
+        let sheet = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        sheet.add_css_class("zen-sheet");
+        sheet.set_halign(gtk4::Align::Center);
+        sheet.set_valign(gtk4::Align::Start);
+        sheet.set_margin_top(76);
+        sheet.set_size_request(600, -1);
+
+        let input_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        input_row.add_css_class("zen-palette-input-row");
+        let icon = gtk4::Image::from_icon_name("document-open-recent-symbolic");
+        icon.set_opacity(0.65);
+
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("zen-palette-input");
+        entry.set_has_frame(false);
+        entry.set_hexpand(true);
+        entry.set_placeholder_text(Some("Search command history…"));
+
+        let scope_btn = gtk4::Button::with_label("All");
+        scope_btn.add_css_class("zen-picker-pill");
+        scope_btn.add_css_class("flat");
+        scope_btn.set_focusable(false);
+        scope_btn.set_tooltip_text(Some("Toggle All vs This Directory (Tab)"));
+
+        let esc_cap = gtk4::Label::new(Some("Esc"));
+        esc_cap.add_css_class("zen-keycap");
+
+        input_row.append(&icon);
+        input_row.append(&entry);
+        input_row.append(&scope_btn);
+        input_row.append(&esc_cap);
+
+        let scroller = gtk4::ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroller.set_max_content_height(360);
+        scroller.set_propagate_natural_height(true);
+
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        list_box.set_margin_top(4);
+        list_box.set_margin_bottom(4);
+        scroller.set_child(Some(&list_box));
+
+        let footer = gtk4::Label::new(Some(
+            "↵ insert  ·  Shift+↵ run  ·  Tab this dir  ·  esc close",
+        ));
+        footer.add_css_class("zen-palette-footer");
+        footer.set_xalign(0.0);
+
+        sheet.append(&input_row);
+        sheet.append(&scroller);
+        sheet.append(&footer);
+
+        let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+        holder.append(&sheet);
+        scrim.append(&holder);
+
+        overlay.add_overlay(&scrim);
+
+        let h = Self {
+            scrim,
+            sheet,
+            entry,
+            scope_btn,
+            list_box,
+            history: Rc::new(RefCell::new(None)),
+            target_pane: Rc::new(RefCell::new(None)),
+            cwd_only: Rc::new(RefCell::new(false)),
+            hits: Rc::new(RefCell::new(Vec::new())),
+            selected_idx: Rc::new(RefCell::new(0)),
+            last_pointer: Rc::new(RefCell::new((-1.0, -1.0))),
+            on_close: Rc::new(RefCell::new(None)),
+        };
+
+        h.wire_events();
+        h
+    }
+
+    pub fn set_on_close<F: Fn() + 'static>(&self, cb: F) {
+        *self.on_close.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.scrim.is_visible()
+    }
+
+    pub fn open(&self, history: SharedHistory, pane: ZenPane, window_width: i32) {
+        let w = ((window_width as f64) * 0.66).clamp(520.0, 760.0).round() as i32;
+        self.sheet.set_size_request(w, -1);
+        *self.history.borrow_mut() = Some(history);
+        *self.target_pane.borrow_mut() = Some(pane);
+        *self.selected_idx.borrow_mut() = 0;
+        self.sync_scope_button();
+        self.entry.set_text("");
+        self.refilter();
+        self.scrim.set_visible(true);
+        self.entry.grab_focus();
+    }
+
+    pub fn close(&self) {
+        if !self.scrim.is_visible() {
+            return;
+        }
+        self.scrim.set_visible(false);
+        *self.target_pane.borrow_mut() = None;
+        if let Some(cb) = &*self.on_close.borrow() {
+            cb();
+        }
+    }
+
+    fn toggle_scope(&self) {
+        let mut cur = self.cwd_only.borrow_mut();
+        *cur = !*cur;
+        drop(cur);
+        *self.selected_idx.borrow_mut() = 0;
+        self.sync_scope_button();
+        self.refilter();
+    }
+
+    fn sync_scope_button(&self) {
+        if *self.cwd_only.borrow() {
+            self.scope_btn.set_label("This Dir");
+            self.scope_btn.add_css_class("active");
+        } else {
+            self.scope_btn.set_label("All");
+            self.scope_btn.remove_css_class("active");
+        }
+    }
+
+    fn wire_events(&self) {
+        let h = self.clone();
+        self.entry.connect_changed(move |_| {
+            *h.selected_idx.borrow_mut() = 0;
+            h.refilter();
+        });
+
+        let h = self.clone();
+        self.scope_btn.connect_clicked(move |_| {
+            h.toggle_scope();
+            h.entry.grab_focus();
+        });
+
+        let key = gtk4::EventControllerKey::new();
+        let h = self.clone();
+        key.connect_key_pressed(move |_, keyval, _, state| {
+            let count = h.hits.borrow().len();
+            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            match keyval {
+                gtk4::gdk::Key::Escape => {
+                    h.close();
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Tab | gtk4::gdk::Key::ISO_Left_Tab => {
+                    h.toggle_scope();
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+                    h.activate_selected(shift);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Down => {
+                    h.move_selection(1, count);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::Up => {
+                    h.move_selection(-1, count);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::n | gtk4::gdk::Key::N | gtk4::gdk::Key::j | gtk4::gdk::Key::J
+                    if ctrl =>
+                {
+                    h.move_selection(1, count);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::p | gtk4::gdk::Key::P | gtk4::gdk::Key::k | gtk4::gdk::Key::K
+                    if ctrl =>
+                {
+                    h.move_selection(-1, count);
+                    glib::Propagation::Stop
+                }
+                gtk4::gdk::Key::r | gtk4::gdk::Key::R if ctrl => {
+                    h.move_selection(1, count);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        self.entry.add_controller(key);
+
+        let click = gtk4::GestureClick::new();
+        let h = self.clone();
+        let sheet_weak = self.sheet.downgrade();
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(s) = sheet_weak.upgrade() {
+                if let Some(bounds) = s.compute_bounds(&h.scrim) {
+                    if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
+                        h.close();
+                    }
+                }
+            }
+        });
+        self.scrim.add_controller(click);
+    }
+
+    fn move_selection(&self, delta: isize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut idx = self.selected_idx.borrow_mut();
+        let cur = *idx as isize;
+        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        *idx = next;
+        drop(idx);
+        self.update_selection_classes();
+    }
+
+    fn activate_selected(&self, execute: bool) {
+        let idx = *self.selected_idx.borrow();
+        let cmd = self.hits.borrow().get(idx).map(|h| h.command.clone());
+        let pane = self.target_pane.borrow().clone();
+        self.close();
+        if let (Some(cmd), Some(p)) = (cmd, pane) {
+            p.write_paste_text(&cmd);
+            if execute {
+                p.send_text_as_keystrokes("\r");
+            }
+        }
+    }
+
+    fn refilter(&self) {
+        let Some(hist) = self.history.borrow().clone() else {
+            return;
+        };
+        let cwd = self
+            .target_pane
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.cwd())
+            .map(|p| p.to_string_lossy().into_owned());
+        let cwd_only = *self.cwd_only.borrow();
+        let query = self.entry.text().to_string();
+        let results = hist
+            .borrow_mut()
+            .search_fuzzy(&query, cwd.as_deref(), cwd_only, 40);
+        *self.hits.borrow_mut() = results;
+        self.rebuild_rows();
+    }
+
+    fn rebuild_rows(&self) {
+        while let Some(c) = self.list_box.first_child() {
+            self.list_box.remove(&c);
+        }
+
+        let hits = self.hits.borrow();
+        if hits.is_empty() {
+            let empty = gtk4::Label::new(Some("No matching commands in history"));
+            empty.add_css_class("zen-palette-sub");
+            empty.set_margin_top(14);
+            empty.set_margin_bottom(14);
+            self.list_box.append(&empty);
+            return;
+        }
+
+        let sel = (*self.selected_idx.borrow()).min(hits.len().saturating_sub(1));
+        *self.selected_idx.borrow_mut() = sel;
+
+        for (idx, hit) in hits.iter().enumerate() {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            row.add_css_class("zen-palette-row");
+            if idx == sel {
+                row.add_css_class("selected");
+            }
+
+            let dot = gtk4::Label::new(Some("●"));
+            if matches!(hit.last_exit_code, Some(c) if c != 0) {
+                dot.add_css_class("zen-history-err");
+            } else {
+                dot.add_css_class("zen-history-ok");
+            }
+
+            let cmd_lbl = gtk4::Label::new(None);
+            cmd_lbl.add_css_class("zen-history-cmd");
+            cmd_lbl.set_xalign(0.0);
+            cmd_lbl.set_hexpand(true);
+            cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            cmd_lbl.set_markup(&highlight_markup(&hit.command, &hit.match_indices));
+
+            row.append(&dot);
+            row.append(&cmd_lbl);
+
+            if let Some(ec) = hit.last_exit_code.filter(|&c| c != 0) {
+                let ec_lbl = gtk4::Label::new(Some(&format!("exit {ec}")));
+                ec_lbl.add_css_class("zen-hover-err");
+                row.append(&ec_lbl);
+            }
+
+            if let Some(cwd) = &hit.last_cwd {
+                let base = std::path::Path::new(cwd)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| cwd.clone());
+                let cwd_lbl = gtk4::Label::new(Some(&base));
+                cwd_lbl.add_css_class("zen-palette-sub");
+                cwd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                row.append(&cwd_lbl);
+            }
+
+            let age = format_relative_age(hit.timestamp);
+            if !age.is_empty() {
+                let age_lbl = gtk4::Label::new(Some(&age));
+                age_lbl.add_css_class("zen-palette-sub");
+                age_lbl.add_css_class("zen-counter");
+                row.append(&age_lbl);
+            }
+
+            let motion = gtk4::EventControllerMotion::new();
+            let h = self.clone();
+            motion.connect_motion(move |_, x, y| {
+                let prev = *h.last_pointer.borrow();
+                if (prev.0 - x).abs() > 1.0 || (prev.1 - y).abs() > 1.0 {
+                    *h.last_pointer.borrow_mut() = (x, y);
+                    *h.selected_idx.borrow_mut() = idx;
+                    h.update_selection_classes();
+                }
+            });
+            row.add_controller(motion);
+
+            let click = gtk4::GestureClick::new();
+            let h = self.clone();
+            click.connect_pressed(move |g, _, _, _| {
+                let shift = g
+                    .current_event_state()
+                    .contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                *h.selected_idx.borrow_mut() = idx;
+                h.activate_selected(shift);
+            });
+            row.add_controller(click);
+
+            self.list_box.append(&row);
+        }
+    }
+
+    fn update_selection_classes(&self) {
+        let sel = *self.selected_idx.borrow();
+        let mut child = self.list_box.first_child();
+        let mut i = 0;
+        while let Some(w) = child {
+            if i == sel {
+                w.add_css_class("selected");
+            } else {
+                w.remove_css_class("selected");
+            }
+            child = w.next_sibling();
+            i += 1;
+        }
+    }
 }

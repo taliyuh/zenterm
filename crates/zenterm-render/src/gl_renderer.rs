@@ -17,6 +17,7 @@ pub struct PaneRenderState<'a> {
     pub hovered_link: Option<&'a str>,
     pub ctrl_held: bool,
     pub quick_select: Option<(&'a [QuickSelectMatch], &'a str)>,
+    pub ghost_text: Option<(usize, usize, &'a str)>,
 }
 
 /// Vertex layout for instanced colored quads (backgrounds, decorations, cursor, hints)
@@ -361,6 +362,36 @@ impl TerminalRenderer {
                 let before = shaped_glyphs.len();
                 fonts.shape_label_into(&note.text, note.row, start_col, false, &mut shaped_glyphs);
                 note_colors.push((shaped_glyphs.len() - before, color));
+            }
+        }
+
+        // Inline command suggestion ghost text right after the cursor
+        if let Some((grow, gcol, gtext)) = state.ghost_text {
+            if state.is_focused
+                && state.window_focused
+                && !snapshot.alt_screen
+                && !gtext.is_empty()
+                && grow < snapshot.rows
+                && gcol < snapshot.cols
+            {
+                let max_chars = snapshot.cols.saturating_sub(gcol);
+                if max_chars > 0 {
+                    let clipped: String = gtext.chars().take(max_chars).collect();
+                    let rgb = mix_rgb(
+                        [theme.fg.r, theme.fg.g, theme.fg.b],
+                        [theme.bg.r, theme.bg.g, theme.bg.b],
+                        0.58,
+                    );
+                    let color = [
+                        rgb[0] as f32 / 255.0,
+                        rgb[1] as f32 / 255.0,
+                        rgb[2] as f32 / 255.0,
+                        1.0,
+                    ];
+                    let before = shaped_glyphs.len();
+                    fonts.shape_label_into(&clipped, grow, gcol, false, &mut shaped_glyphs);
+                    note_colors.push((shaped_glyphs.len() - before, color));
+                }
             }
         }
 

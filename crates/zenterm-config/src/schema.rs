@@ -215,6 +215,8 @@ pub struct TerminalConfig {
     /// Show how long a command took, next to the following prompt, when it
     /// ran at least this many seconds (needs shell integration). 0 = off.
     pub command_duration_threshold_secs: u64,
+    /// Show dimmed inline command suggestions from history at the prompt.
+    pub inline_suggestions: bool,
     /// Key that, held while dragging inside a terminal, moves the pane
     /// instead of selecting text. The handle at the top of a pane in a
     /// split tab always works.
@@ -245,6 +247,7 @@ impl Default for TerminalConfig {
             initial_cols: 120,
             initial_rows: 32,
             command_duration_threshold_secs: 3,
+            inline_suggestions: true,
             pane_drag_modifier: PaneDragModifier::Alt,
         }
     }
