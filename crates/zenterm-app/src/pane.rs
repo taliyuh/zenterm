@@ -254,6 +254,10 @@ struct PaneState {
     context_row: Option<usize>,
 }
 
+/// Pointer travel (px) before a press turns into a selection drag, so a click
+/// with a slightly unsteady hand doesn't select a character.
+const DRAG_SELECT_THRESHOLD: f64 = 4.0;
+
 #[derive(Clone)]
 pub struct ZenPane {
     pub root: gtk4::Overlay,
@@ -1789,6 +1793,10 @@ impl ZenPane {
             let Some((sx, sy)) = gesture.start_point() else {
                 return;
             };
+            let dragging = state_rc.borrow().drag_select_pos.is_some();
+            if !dragging && dx.hypot(dy) < DRAG_SELECT_THRESHOLD {
+                return;
+            }
             state_rc.borrow_mut().drag_select_pos = Some((sx + dx, sy + dy));
             pane_clone.follow_drag_pointer();
             pane_clone.update_drag_autoscroll();

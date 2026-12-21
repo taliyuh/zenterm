@@ -11,7 +11,7 @@ use alacritty_terminal::event::{Event as AlacEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     CharsetIndex, Color, CursorShape as AlacCursorShape, NamedColor, Processor, Rgb, StandardCharset,
@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 const MARK_SCHEME: &str = "zenterm-mark:";
 const MARK_ID_PREFIX: &str = "zt";
 const MAX_ANNOTATIONS: usize = 1024;
+
+/// How far (in cells) a link or path is followed onto rows above and below.
+const MAX_WRAPPED_TOKEN: usize = 4096;
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).expect("url regex"));
@@ -258,7 +261,7 @@ impl TerminalSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn debug_grid(&self) -> &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell> {
+    pub(crate) fn debug_grid(&self) -> &alacritty_terminal::grid::Grid<Cell> {
         self.term.grid()
     }
 
@@ -389,7 +392,7 @@ impl TerminalSession {
         let mut i = 0;
         while i < bytes.len() {
             if self.vte_tracker.is_ground() {
-                if bytes[i] == b'\r' && self.term.selection.is_none() {
+                if bytes[i] == b'\r' {
                     let grid = self.term.grid_mut();
                     grid.cursor.point.column = Column(0);
                     grid.cursor.input_needs_wrap = false;
@@ -477,7 +480,9 @@ impl TerminalSession {
 
     #[inline]
     fn can_bulk_ascii(&self) -> bool {
-        if self.term.mode().contains(TermMode::INSERT) || self.term.selection.is_some() {
+        // A selection doesn't matter here: printing never changes it (only
+        // scrolling and clearing do), and every click leaves one behind.
+        if self.term.mode().contains(TermMode::INSERT) {
             return false;
         }
         let cursor = &self.term.grid().cursor;
@@ -716,10 +721,14 @@ impl TerminalSession {
         self.dirty = true;
     }
 
+    /// Moves the dragged end of the selection to the cell. The cell the drag
+    /// started on and the one under the pointer are both selected, whichever
+    /// direction the drag goes.
     pub fn update_selection(&mut self, col: usize, row: usize) {
         let point = self.viewport_to_grid_point(col, row);
         if let Some(sel) = &mut self.term.selection {
             sel.update(point, Side::Right);
+            sel.include_all();
             self.dirty = true;
         }
     }
@@ -728,25 +737,11 @@ impl TerminalSession {
     /// or starts a new selection there when nothing is selected. The other end
     /// stays where it was, even if it has scrolled out of view.
     pub fn extend_selection(&mut self, col: usize, row: usize) {
-        let point = self.viewport_to_grid_point(col, row);
-        let Some(sel) = &mut self.term.selection else {
+        if self.term.selection.is_some() {
+            self.update_selection(col, row);
+        } else {
             self.start_simple_selection(col, row);
-            return;
-        };
-        sel.update(point, Side::Right);
-        // When the click lands before the anchor, include the clicked cell.
-        let before_anchor = self
-            .term
-            .selection
-            .as_ref()
-            .and_then(|s| s.to_range(&self.term))
-            .is_some_and(|r| point < r.start);
-        if before_anchor {
-            if let Some(sel) = &mut self.term.selection {
-                sel.update(point, Side::Left);
-            }
         }
-        self.dirty = true;
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1021,22 +1016,27 @@ impl TerminalSession {
                 edge_bg.get_or_insert(bg);
             }
 
-            let selected = content
-                .selection
-                .is_some_and(|sel| sel.contains(pt));
+            // A wide character is highlighted whole, whichever half is selected.
+            let selected = content.selection.is_some_and(|sel| {
+                sel.contains(pt)
+                    || (cell.flags.contains(Flags::WIDE_CHAR) && sel.contains(Point::new(pt.line, pt.column + 1)))
+                    || (cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && col > 0
+                        && sel.contains(Point::new(pt.line, pt.column - 1)))
+            });
 
             let mut is_match = false;
             let mut is_current = false;
             if let Some(matches) = active_search {
                 if pt.line.0 != cur_line {
                     cur_line = pt.line.0;
-                    let lo = matches.partition_point(|m| m.line < cur_line);
-                    let hi = lo + matches[lo..].partition_point(|m| m.line == cur_line);
+                    let lo = matches.partition_point(|m| m.end_line < cur_line);
+                    let hi = lo + matches[lo..].partition_point(|m| m.line <= cur_line);
                     line_matches = (lo, hi);
                 }
                 for idx in line_matches.0..line_matches.1 {
                     let m = &matches[idx];
-                    if col >= m.start_col && col <= m.end_col {
+                    if (m.line, m.start_col) <= (cur_line, col) && (cur_line, col) <= (m.end_line, m.end_col) {
                         is_match = true;
                         if current_match_idx == Some(idx) {
                             is_current = true;
@@ -1164,240 +1164,194 @@ impl TerminalSession {
         out.images = self.images.visible_images(display_offset, rows);
     }
 
+    /// Finds every match in the scrollback and on the screen, in order. Rows the
+    /// terminal wrapped are searched as the one line they were printed as, so a
+    /// match can start on one row and end on a later one.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, regex::Error> {
         if query.pattern.is_empty() {
             return Ok(Vec::new());
         }
 
-        let grid = self.term.grid();
-        let topmost = self.term.topmost_line().0;
-        let bottommost = self.term.bottommost_line().0;
         let cols = self.term.columns();
+        // The blanks after a line's text aren't part of it: `$` must match right
+        // after the text. Plain text with a space may still end in one.
+        let trim_spaces = query.regex || !query.pattern.contains(' ');
         let mut matches = Vec::new();
-        let mut byte_to_col: Vec<usize> = Vec::new();
 
-        // Fast literal path using SIMD memchr::memmem.
+        // Fast literal path using SIMD memchr::memmem. It keeps one byte per cell,
+        // so a byte offset is a cell position.
         if !query.regex && !query.whole_word && query.pattern.is_ascii() {
             let lowercase = !query.case_sensitive;
-            let needle: Vec<u8> = if lowercase {
-                query.pattern.bytes().map(|b| b.to_ascii_lowercase()).collect()
-            } else {
-                query.pattern.as_bytes().to_vec()
-            };
+            let mut needle = query.pattern.clone().into_bytes();
+            if lowercase {
+                needle.make_ascii_lowercase();
+            }
             let finder = memchr::memmem::Finder::new(&needle);
-            let trim_spaces = !query.pattern.contains(' ');
-            let mut row_bytes: Vec<u8> = Vec::with_capacity(cols);
-
-            for l in topmost..=bottommost {
-                let row = &grid[Line(l)];
-                let cells = &row[..Column(cols)];
-                let mut active = cells;
-                if trim_spaces {
-                    while let Some((last, rest)) = active.split_last() {
-                        if last.c == ' '
-                            && !last
-                                .flags
-                                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                        {
-                            active = rest;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if active.len() < needle.len() {
-                    continue;
-                }
-
-                row_bytes.clear();
-                for cell in active {
-                    if cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                        || !cell.c.is_ascii()
-                    {
-                        // Non-ASCII / spacer sentinel keeps 1-to-1 column indexing and never matches ASCII.
-                        row_bytes.push(0xFF);
+            let mut bytes: Vec<u8> = Vec::with_capacity(cols);
+            self.for_each_wrapped_line(trim_spaces, |first, rows| {
+                bytes.clear();
+                for cell in rows.iter().copied().flatten() {
+                    // Non-ASCII / spacer sentinel keeps 1-to-1 column indexing and never matches ASCII.
+                    bytes.push(if is_spacer(cell) || !cell.c.is_ascii() {
+                        0xFF
+                    } else if lowercase {
+                        (cell.c as u8).to_ascii_lowercase()
                     } else {
-                        let b = cell.c as u8;
-                        row_bytes.push(if lowercase { b.to_ascii_lowercase() } else { b });
-                    }
-                }
-
-                for m_start in finder.find_iter(&row_bytes) {
-                    matches.push(SearchMatch {
-                        line: l,
-                        start_col: m_start,
-                        end_col: m_start + needle.len() - 1,
+                        cell.c as u8
                     });
                 }
-            }
+                for start in finder.find_iter(&bytes) {
+                    let end = start + needle.len() - 1;
+                    matches.push(SearchMatch {
+                        line: first + (start / cols) as i32,
+                        start_col: start % cols,
+                        end_line: first + (end / cols) as i32,
+                        end_col: end % cols,
+                    });
+                }
+            });
             return Ok(matches);
         }
 
-        if !query.regex && !query.whole_word && query.case_sensitive {
-            let needle = query.pattern.as_bytes();
-            let finder = memchr::memmem::Finder::new(needle);
-            let trim_spaces = !query.pattern.contains(' ');
-            let mut row_bytes: Vec<u8> = Vec::with_capacity(cols * 2);
-
-            for l in topmost..=bottommost {
-                let row = &grid[Line(l)];
-                let mut active_cols = cols;
-                if trim_spaces {
-                    while active_cols > 0 {
-                        let c = &row[Column(active_cols - 1)];
-                        if c.c == ' '
-                            && !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                        {
-                            active_cols -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if active_cols == 0 {
-                        continue;
-                    }
-                }
-
-                row_bytes.clear();
-                for c_idx in 0..active_cols {
-                    let cell = &row[Column(c_idx)];
-                    if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                        continue;
-                    }
-                    let mut tmp = [0u8; 4];
-                    row_bytes.extend_from_slice(cell.c.encode_utf8(&mut tmp).as_bytes());
-                }
-                if row_bytes.len() < needle.len() {
-                    continue;
-                }
-                let mut built_map = false;
-                for m_start in finder.find_iter(&row_bytes) {
-                    let m_end = m_start + needle.len();
-                    if !built_map {
-                        fill_byte_to_col(&row[..Column(active_cols)], &mut byte_to_col);
-                        built_map = true;
-                    }
-                    if m_start >= byte_to_col.len() || m_end == 0 {
-                        continue;
-                    }
-                    matches.push(SearchMatch {
-                        line: l,
-                        start_col: byte_to_col[m_start],
-                        end_col: byte_to_col[(m_end - 1).min(byte_to_col.len() - 1)],
-                    });
-                }
-            }
-            return Ok(matches);
-        }
-
-        let pat = if query.regex {
-            if query.whole_word {
-                format!(r"\b(?:{})\b", query.pattern)
-            } else {
-                query.pattern.clone()
-            }
+        let mut pat = if query.regex {
+            query.pattern.clone()
         } else {
-            let escaped = regex::escape(&query.pattern);
-            if query.whole_word {
-                format!(r"\b{escaped}\b")
-            } else {
-                escaped
-            }
+            regex::escape(&query.pattern)
         };
-
+        if query.whole_word {
+            pat = format!(r"\b(?:{pat})\b");
+        }
         let re = RegexBuilder::new(&pat)
             .case_insensitive(!query.case_sensitive)
             .build()?;
 
         let mut text = String::with_capacity(cols * 2);
-
-        for l in topmost..=bottommost {
-            let row = &grid[Line(l)];
+        // Where each row starts in `text`, and the column of every byte of one of them.
+        let mut row_starts: Vec<usize> = Vec::new();
+        let mut byte_to_col: Vec<usize> = Vec::new();
+        self.for_each_wrapped_line(trim_spaces, |first, rows| {
             text.clear();
-            let mut is_ascii_row = true;
-            for c_idx in 0..cols {
-                let cell = &row[Column(c_idx)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    is_ascii_row = false;
-                    continue;
-                }
-                if !cell.c.is_ascii() {
-                    is_ascii_row = false;
-                }
-                text.push(cell.c);
-            }
-            let mut built_map = false;
-            for m in re.find_iter(&text) {
-                if m.end() == 0 {
-                    continue;
-                }
-                let (start_col, end_col) = if is_ascii_row {
-                    (m.start(), m.end() - 1)
-                } else {
-                    if !built_map {
-                        fill_byte_to_col(&row[..Column(cols)], &mut byte_to_col);
-                        built_map = true;
-                    }
-                    if m.start() >= byte_to_col.len() {
+            row_starts.clear();
+            let mut one_byte_per_cell = true;
+            for row in rows {
+                row_starts.push(text.len());
+                for cell in *row {
+                    if is_spacer(cell) {
+                        one_byte_per_cell = false;
                         continue;
                     }
-                    (
-                        byte_to_col[m.start()],
-                        byte_to_col[(m.end() - 1).min(byte_to_col.len() - 1)],
-                    )
-                };
-                matches.push(SearchMatch {
-                    line: l,
-                    start_col,
-                    end_col,
-                });
+                    one_byte_per_cell &= cell.c.is_ascii();
+                    text.push(cell.c);
+                }
             }
-        }
+            let mut mapped_row = None;
+            let mut cell_at = |byte: usize| {
+                let row = row_starts.partition_point(|&start| start <= byte) - 1;
+                let offset = byte - row_starts[row];
+                if one_byte_per_cell {
+                    return (first + row as i32, offset);
+                }
+                if mapped_row != Some(row) {
+                    fill_byte_to_col(rows[row], &mut byte_to_col);
+                    mapped_row = Some(row);
+                }
+                (first + row as i32, byte_to_col[offset])
+            };
+            // A pattern such as `x*` also matches nothing at all, which can't be shown.
+            for m in re.find_iter(&text).filter(|m| !m.is_empty()) {
+                let (line, start_col) = cell_at(m.start());
+                let (end_line, end_col) = cell_at(m.end() - 1);
+                matches.push(SearchMatch { line, start_col, end_line, end_col });
+            }
+        });
         Ok(matches)
     }
 
+    /// Calls `f` with the first line number and the rows of each line of output,
+    /// oldest first. Rows the terminal wrapped belong to the same line.
+    fn for_each_wrapped_line(&self, trim_spaces: bool, mut f: impl FnMut(i32, &[&[Cell]])) {
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let bottom = self.term.bottommost_line().0;
+        let mut rows: Vec<&[Cell]> = Vec::new();
+        let mut first = self.term.topmost_line().0;
+        for l in first..=bottom {
+            let mut row = &grid[Line(l)][..Column(cols)];
+            let wrapped = l < bottom && row.last().is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
+            if trim_spaces && !wrapped {
+                let blank = row.iter().rev().take_while(|c| c.c == ' ' && !is_spacer(c)).count();
+                row = &row[..row.len() - blank];
+            }
+            rows.push(row);
+            if !wrapped {
+                f(first, &rows);
+                rows.clear();
+                first = l + 1;
+            }
+        }
+    }
+
+    /// Everything worth copying on the screen. A match on a wrapped line may
+    /// start above the screen or end below it: `text` is all of it, the
+    /// position only what shows.
     pub fn find_quick_select_matches(&self) -> Vec<QuickSelectMatch> {
         let grid = self.term.grid();
-        let display_offset = grid.display_offset() as i32;
-        let rows = self.term.screen_lines();
         let cols = self.term.columns();
+        let top = -(grid.display_offset() as i32);
+        let bottom = top + self.term.screen_lines() as i32 - 1;
+        let reach = (MAX_WRAPPED_TOKEN / cols + 1) as i32;
+        let wraps = |line: i32| grid[Line(line)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
 
-        let compiled = &*QUICK_SELECT_RES;
+        let highest = (top - reach).max(self.term.topmost_line().0);
+        let mut line = top;
+        while line > highest && wraps(line - 1) {
+            line -= 1;
+        }
+        let lowest = (bottom + reach).min(self.term.bottommost_line().0);
 
         let mut raw_matches = Vec::new();
-        for row_idx in 0..rows {
-            let grid_line = Line(row_idx as i32 - display_offset);
-            let row = &grid[grid_line];
-            let mut text = String::with_capacity(cols);
-            let mut byte_to_col = Vec::with_capacity(cols + 1);
-            for c_idx in 0..cols {
-                let cell = &row[Column(c_idx)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
+        let mut text = String::with_capacity(cols * 2);
+        // The cell of every byte of `text`, counted from the line's first cell.
+        let mut byte_to_cell: Vec<usize> = Vec::with_capacity(cols * 2);
+        let mut taken: Vec<bool> = Vec::new();
+        while line <= bottom {
+            let first = line;
+            text.clear();
+            byte_to_cell.clear();
+            loop {
+                let row_start = (line - first) as usize * cols;
+                for (col, cell) in grid[Line(line)][..Column(cols)].iter().enumerate() {
+                    if !is_spacer(cell) {
+                        text.push(cell.c);
+                        byte_to_cell.resize(text.len(), row_start + col);
+                    }
                 }
-                text.push(cell.c);
-                byte_to_col.resize(text.len(), c_idx);
+                line += 1;
+                if line > lowest || !wraps(line - 1) {
+                    break;
+                }
             }
 
-            let mut occupied = vec![false; cols];
-            for (kind, re) in compiled {
+            taken.clear();
+            taken.resize(text.len(), false);
+            let shown_from = (top - first).max(0) as usize * cols;
+            let shown_to = (bottom - first + 1) as usize * cols - 1;
+            for (kind, re) in &*QUICK_SELECT_RES {
                 for m in re.find_iter(&text) {
-                    if m.start() >= byte_to_col.len() || m.end() == 0 {
+                    if m.is_empty() || taken[m.range()].contains(&true) {
                         continue;
                     }
-                    let start_col = byte_to_col[m.start()];
-                    let end_col = byte_to_col[(m.end() - 1).min(byte_to_col.len() - 1)];
-                    if (start_col..=end_col).any(|c| occupied.get(c).copied().unwrap_or(false)) {
+                    taken[m.range()].fill(true);
+                    let (start, end) = (byte_to_cell[m.start()], byte_to_cell[m.end() - 1]);
+                    if end < shown_from || start > shown_to {
                         continue;
                     }
-                    for c in start_col..=end_col {
-                        if let Some(slot) = occupied.get_mut(c) {
-                            *slot = true;
-                        }
-                    }
-                    raw_matches.push((row_idx, start_col, end_col, m.as_str().to_string(), *kind));
+                    let place = |cell: usize| {
+                        ((first - top + (cell / cols) as i32) as usize, cell % cols)
+                    };
+                    let (row, start_col) = place(start.max(shown_from));
+                    let (end_row, end_col) = place(end.min(shown_to));
+                    raw_matches.push((row, start_col, end_row, end_col, m.as_str().to_string(), *kind));
                 }
             }
         }
@@ -1406,9 +1360,10 @@ impl TerminalSession {
         raw_matches
             .into_iter()
             .zip(labels)
-            .map(|((row, start_col, end_col, text, kind), label)| QuickSelectMatch {
+            .map(|((row, start_col, end_row, end_col, text, kind), label)| QuickSelectMatch {
                 row,
                 start_col,
+                end_row,
                 end_col,
                 text,
                 label,
@@ -1677,21 +1632,61 @@ impl TerminalSession {
                 return Some(h.uri().to_string());
             }
         }
-        // Fallback: detect plain HTTP(S) URL under cursor on the same row
-        let row_ref = &self.term.grid()[point.line];
-        let mut text = String::with_capacity(cols);
-        let mut col_bytes = Vec::with_capacity(cols);
-        for c in 0..cols {
-            col_bytes.push(text.len());
-            text.push(row_ref[Column(c)].c);
+        self.plain_url_at(point)
+    }
+
+    /// The plain HTTP(S) URL at `point`, also when it wraps onto other rows.
+    /// This runs on every pointer move, so it reads no further than the URL.
+    fn plain_url_at(&self, point: Point) -> Option<String> {
+        let grid = self.term.grid();
+        let last_col = self.term.columns() - 1;
+        let wraps = |line: Line| grid[line][Column(last_col)].flags.contains(Flags::WRAPLINE);
+        let in_url = |cell: &Cell| is_spacer(cell) || is_url_char(cell.c);
+        if !in_url(&grid[point]) {
+            return None;
         }
-        let target_byte = col_bytes.get(col).copied()?;
-        for m in URL_RE.find_iter(&text) {
-            if target_byte >= m.start() && target_byte < m.end() {
-                return Some(m.as_str().to_string());
+
+        let mut start = point;
+        for _ in 0..MAX_WRAPPED_TOKEN {
+            let before = if start.column.0 > 0 {
+                Point::new(start.line, start.column - 1)
+            } else if start.line > self.term.topmost_line() && wraps(start.line - 1) {
+                Point::new(start.line - 1, Column(last_col))
+            } else {
+                break;
+            };
+            if !in_url(&grid[before]) {
+                break;
             }
+            start = before;
         }
-        None
+
+        let mut text = String::new();
+        let mut target = 0;
+        let mut at = start;
+        for _ in 0..2 * MAX_WRAPPED_TOKEN {
+            let cell = &grid[at];
+            if !in_url(cell) {
+                break;
+            }
+            if !is_spacer(cell) {
+                if at <= point {
+                    target = text.len();
+                }
+                text.push(cell.c);
+            }
+            at = if at.column.0 < last_col {
+                Point::new(at.line, at.column + 1)
+            } else if at.line < self.term.bottommost_line() && wraps(at.line) {
+                Point::new(at.line + 1, Column(0))
+            } else {
+                break;
+            };
+        }
+        URL_RE
+            .find_iter(&text)
+            .find(|m| m.range().contains(&target))
+            .map(|m| m.as_str().to_string())
     }
 
     fn viewport_to_grid_point(&self, col: usize, row: usize) -> Point {
@@ -1748,7 +1743,7 @@ fn csi_tilde_key(code: u8, mod_param: u8) -> Vec<u8> {
 }
 
 fn resolve_cell_colors(
-    cell: &alacritty_terminal::term::cell::Cell,
+    cell: &Cell,
     theme: &ThemePalette,
     term_colors: &alacritty_terminal::term::color::Colors,
 ) -> ([u8; 3], [u8; 3], bool) {
@@ -1884,11 +1879,21 @@ fn generate_hint_labels(count: usize) -> Vec<String> {
     labels
 }
 
+/// The characters `URL_RE` allows after the scheme.
 #[inline]
-fn fill_byte_to_col(row: &[alacritty_terminal::term::cell::Cell], out: &mut Vec<usize>) {
+fn is_url_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '<' | '>' | '[' | ']' | '(' | ')' | '\'' | '"' | '`')
+}
+
+#[inline]
+fn is_spacer(cell: &Cell) -> bool {
+    cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+fn fill_byte_to_col(row: &[Cell], out: &mut Vec<usize>) {
     out.clear();
     for (c_idx, cell) in row.iter().enumerate() {
-        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        if is_spacer(cell) {
             continue;
         }
         let len = cell.c.len_utf8();

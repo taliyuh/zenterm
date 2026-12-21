@@ -190,6 +190,92 @@ mod tests {
         assert_eq!(m_re.len(), 3); // BAR, bar, baz
     }
 
+    fn find(s: &TerminalSession, pattern: &str, case_sensitive: bool, regex: bool, whole_word: bool) -> Vec<((i32, usize), (i32, usize))> {
+        let q = SearchQuery { pattern: pattern.into(), case_sensitive, regex, whole_word };
+        let found = s.search(&q).unwrap();
+        found.iter().map(|m| ((m.line, m.start_col), (m.end_line, m.end_col))).collect()
+    }
+
+    fn narrow_session(cols: u16, rows: u16, text: &str) -> TerminalSession {
+        let mut s = TerminalSession::new(cols, rows, 1000, SecurityConfig::default(), PasteConfig::default());
+        s.feed(text.as_bytes());
+        s
+    }
+
+    #[test]
+    fn search_finds_words_wrapped_across_rows() {
+        // Rows: "say hello ", "world, żół", "w and done"
+        let s = narrow_session(10, 6, "say hello world, żółw and done");
+        let split = vec![((0, 4), (1, 4))];
+        assert_eq!(find(&s, "HELLO World", false, false, false), split);
+        assert_eq!(find(&s, "hello world", true, false, false), split);
+        assert_eq!(find(&s, r"hel+o\s\w+", false, true, false), split);
+        assert_eq!(find(&s, "żółw", true, false, false), vec![((1, 7), (2, 0))]);
+        assert_eq!(find(&s, "ŻÓŁW", false, false, true), vec![((1, 7), (2, 0))]);
+        // The word goes on in the next row, so this is not a whole word.
+        assert_eq!(find(&s, "żół", true, false, true), vec![]);
+
+        // One word over three rows.
+        let s = narrow_session(4, 6, "ab0123456789 z");
+        assert_eq!(find(&s, "0123456789", false, false, false), vec![((0, 2), (2, 3))]);
+        assert_eq!(find(&s, r"\d+", false, true, false), vec![((0, 2), (2, 3))]);
+        assert_eq!(find(&s, "x*", false, true, false), vec![]);
+
+        // A wide character that doesn't fit leaves an empty cell at the row's end.
+        let s = narrow_session(10, 6, "abcdefghi中d");
+        assert_eq!(find(&s, "i中d", true, false, false), vec![((0, 8), (1, 2))]);
+
+        // A full row that ends in a real line break is not joined with the next one.
+        let s = narrow_session(10, 6, "0123456789\r\nabc");
+        assert_eq!(find(&s, "9a", false, false, false), vec![]);
+        assert_eq!(find(&s, "9a", false, true, false), vec![]);
+    }
+
+    #[test]
+    fn search_finds_the_same_at_any_width() {
+        let words = ["error", "żółw", "中文", "a", "err", "or", "zen_terminal", "x  y"];
+        let mut text = String::new();
+        for i in 0..300usize {
+            text.push_str(words[(i * i + i / 7) % words.len()]);
+            text.push_str(if i % 23 == 22 { "\r\n" } else { [" ", "", "/"][i % 3] });
+        }
+        let wide = narrow_session(500, 40, &text);
+        for cols in [2, 3, 7, 10, 31, 80] {
+            let s = narrow_session(cols, 40, &text);
+            for (p, case, re, word) in [
+                ("error", false, false, false),
+                ("x  y", true, false, false),
+                ("żółw", true, false, false),
+                ("ŻÓŁW", false, false, false),
+                ("文", true, false, false),
+                ("error", false, false, true),
+                (r"err\w+", false, true, false),
+            ] {
+                let found = find(&s, p, case, re, word);
+                assert!(!found.is_empty(), "{p} at {cols}");
+                assert_eq!(found.len(), find(&wide, p, case, re, word).len(), "{p} at {cols}");
+                assert!(found.windows(2).all(|w| w[0].1 < w[1].0), "{p} at {cols}: in order, not overlapping");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_highlights_every_row_of_a_wrapped_match() {
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        let mut s = narrow_session(4, 3, "ab0123456789 z\r\n9");
+        let q = SearchQuery { pattern: r"\d+".into(), case_sensitive: true, regex: true, whole_word: false };
+        let matches = s.search(&q).unwrap();
+        let lit = |s: &TerminalSession| -> Vec<(u16, u16, bool)> {
+            let snap = s.snapshot(&theme, Some(&matches), Some(0));
+            snap.cells.iter().filter(|c| c.search_match()).map(|c| (c.row, c.col, c.search_current())).collect()
+        };
+        let row = |r: u16, from: u16| (from..4).map(move |c| (r, c, true));
+        // Only the match's last row is on screen; it started in the scrollback.
+        assert_eq!(lit(&s), row(0, 0).chain([(2, 0, false)]).collect::<Vec<_>>());
+        s.scroll_to_offset(s.history_size());
+        assert_eq!(lit(&s), row(0, 2).chain(row(1, 0)).chain(row(2, 0)).collect::<Vec<_>>());
+    }
+
     #[test]
     fn snapshot_marks_search_highlights_on_exact_cells() {
         let mut s = make_session();
@@ -297,6 +383,88 @@ mod tests {
         let matches = s.find_quick_select_matches();
         assert!(matches.iter().any(|m| m.kind == QuickSelectKind::Url && m.text == "https://example.com/docs"));
         assert!(matches.iter().any(|m| m.kind == QuickSelectKind::GitSha && m.text == "7f3a2c1"));
+    }
+
+    fn sized_session(cols: u16, rows: u16) -> TerminalSession {
+        TerminalSession::new(cols, rows, 1000, SecurityConfig::default(), PasteConfig::default())
+    }
+
+    #[test]
+    fn hovering_any_part_of_a_wrapped_url_finds_all_of_it() {
+        let url = "https://example.com/a/long/path?q=1&r=2";
+        let line = format!("go to ({url}) now \u{4F60}\u{597D} https://b.example/x");
+        for cols in 5..70u16 {
+            let mut s = sized_session(cols, 24);
+            s.feed(line.as_bytes());
+            let mut found = Vec::new();
+            for row in 0..24 {
+                for col in 0..cols as usize {
+                    found.extend(s.hyperlink_at(col, row));
+                }
+            }
+            assert_eq!(found.iter().filter(|u| *u == url).count(), url.len(), "{cols} columns");
+            assert_eq!(found.iter().filter(|u| *u == "https://b.example/x").count(), 19, "{cols} columns");
+            assert_eq!(found.len(), url.len() + 19, "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn rows_that_end_with_a_newline_are_not_joined() {
+        let mut s = sized_session(20, 5);
+        s.feed(b"https://example.com/\r\nnext\r\n");
+        assert_eq!(s.hyperlink_at(3, 0).as_deref(), Some("https://example.com/"));
+        assert_eq!(s.hyperlink_at(1, 1), None);
+        assert_eq!(s.find_quick_select_matches()[0].text, "https://example.com/");
+    }
+
+    #[test]
+    fn quick_select_finds_the_same_at_any_width() {
+        let text = "see https://example.com/docs/page?x=1 at /usr/local/share/zenterm/themes and \
+                    commit 7f3a2c1d9e on 192.168.100.200:8080 \u{4F60}\u{597D} ./src/main.rs";
+        let texts = |cols| {
+            let mut s = sized_session(cols, 40);
+            s.feed(text.as_bytes());
+            s.find_quick_select_matches().into_iter().map(|m| (m.kind, m.text)).collect::<Vec<_>>()
+        };
+        let wide = texts(200);
+        assert_eq!(wide.len(), 5);
+        for cols in 5..150 {
+            assert_eq!(texts(cols), wide, "{cols} columns");
+        }
+    }
+
+    #[test]
+    fn quick_select_places_wrapped_matches_on_the_screen() {
+        let place = |s: &TerminalSession| {
+            let m = s.find_quick_select_matches();
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].text, "https://example.com/abcdef");
+            ((m[0].row, m[0].start_col), (m[0].end_row, m[0].end_col))
+        };
+        let mut s = sized_session(10, 4);
+        s.feed(b"see https://example.com/abcdef ok");
+        assert_eq!(place(&s), ((0, 4), (2, 9)));
+        // The first row has scrolled off the top.
+        s.feed(b"\r\n");
+        assert_eq!(place(&s), ((0, 0), (1, 9)));
+        // Only the first row is left at the bottom.
+        let mut s = sized_session(10, 4);
+        s.feed(b"\r\n\r\n\r\nsee https://example.com/abcdef ok");
+        s.scroll_to_offset(3);
+        assert_eq!(place(&s), ((3, 4), (3, 9)));
+    }
+
+    #[test]
+    fn regex_dollar_matches_right_after_the_text() {
+        let mut s = sized_session(20, 6);
+        s.feed(b"build ok\r\nok then\r\nthis one wraps and is ok\r\n");
+        let q = |p: &str| SearchQuery { pattern: p.into(), case_sensitive: true, regex: true, whole_word: false };
+        let at = |p: &str| {
+            s.search(&q(p)).unwrap().iter().map(|m| (m.line, m.start_col, m.end_line, m.end_col)).collect::<Vec<_>>()
+        };
+        assert_eq!(at("ok$"), [(0, 6, 0, 7), (3, 2, 3, 3)]);
+        assert_eq!(at("^ok"), [(1, 0, 1, 1)]);
+        assert_eq!(at("then.*"), [(1, 3, 1, 6)]);
     }
 
     #[test]
@@ -503,6 +671,20 @@ mod tests {
             tcfg.osc52 = alacritty_terminal::term::Osc52::Disabled;
             let mut ref_term = Term::new(tcfg, &Dims(40, 12), VoidListener);
             let mut ref_proc: Processor = Processor::new();
+
+            // A selection made before the output (every click leaves one, even
+            // if it is empty) must not change how the output is parsed.
+            if case_idx % 2 == 1 {
+                use alacritty_terminal::index::{Column, Line, Point, Side};
+                use alacritty_terminal::selection::{Selection, SelectionType};
+                sess.start_simple_selection(3, 2);
+                let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(2), Column(3)), Side::Left);
+                if case_idx % 4 == 3 {
+                    sess.update_selection(9, 6);
+                    sel.update(Point::new(Line(6), Column(9)), Side::Right);
+                }
+                ref_term.selection = Some(sel);
+            }
             ref_proc.advance(&mut ref_term, &sanitized);
 
             // Feed in varying chunk sizes (including 1-byte and split-UTF8/CSI chunks).
@@ -521,6 +703,7 @@ mod tests {
             let g2 = ref_term.grid();
             assert_eq!(g1.history_size(), g2.history_size(), "history mismatch on case {case_idx}");
             assert_eq!(g1.cursor.point, g2.cursor.point, "cursor point mismatch on case {case_idx}");
+            assert_eq!(sess.selected_text(), ref_term.selection_to_string(), "selection mismatch on case {case_idx}");
             assert_eq!(g1.cursor.input_needs_wrap, g2.cursor.input_needs_wrap, "wrap flag mismatch on case {case_idx}");
             let top = -(g1.history_size() as i32);
             let bot = g1.screen_lines() as i32;
@@ -594,5 +777,49 @@ mod tests {
         s.extend_selection(5, 22);
         let text2 = s.selected_text().unwrap();
         assert!(text2.lines().count() < text.lines().count(), "{last}");
+    }
+
+    #[test]
+    fn dragging_selects_both_end_cells_in_every_direction() {
+        let mut s = make_session();
+        s.feed(b"first\r\nUnlocking\r\nActivating\r\n");
+        let mut drag = |from: (usize, usize), to: (usize, usize)| {
+            s.start_simple_selection(from.0, from.1);
+            s.update_selection(to.0, to.1);
+            s.selected_text().unwrap_or_default()
+        };
+        // Up and left, to the very first character of a line.
+        assert_eq!(drag((3, 2), (0, 1)), "Unlocking\nActi");
+        assert_eq!(drag((4, 1), (0, 1)), "Unloc");
+        // Down and right: the same cells.
+        assert_eq!(drag((0, 1), (3, 2)), "Unlocking\nActi");
+        assert_eq!(drag((0, 1), (4, 1)), "Unloc");
+        assert_eq!(drag((0, 1), (0, 1)), "U");
+
+        // Dragging past the start and back keeps the first cell selected.
+        s.start_simple_selection(4, 1);
+        s.update_selection(0, 1);
+        s.update_selection(6, 1);
+        assert_eq!(s.selected_text().unwrap(), "cki");
+        // Shift+click works the same way.
+        s.extend_selection(0, 1);
+        assert_eq!(s.selected_text().unwrap(), "Unloc");
+    }
+
+    #[test]
+    fn both_halves_of_a_wide_character_are_highlighted() {
+        let mut s = make_session();
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        s.feed("a\u{4E2D}b".as_bytes());
+        // From `b` to the right half, and from `a` to the left half.
+        for (from, to) in [(3, 2), (0, 1)] {
+            s.start_simple_selection(from, 0);
+            s.update_selection(to, 0);
+            let snap = s.snapshot(&theme, None, None);
+            for col in [1, 2] {
+                let cell = snap.cells.iter().find(|c| c.row == 0 && c.col == col).unwrap();
+                assert!(cell.selected(), "col {col}, drag {from} -> {to}");
+            }
+        }
     }
 }

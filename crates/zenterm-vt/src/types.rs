@@ -203,6 +203,8 @@ pub struct SearchMatch {
     /// Here we store `grid_line: i32` matching `alacritty_terminal::index::Line`.
     pub line: i32,
     pub start_col: usize,
+    /// Below `line` when the match continues on a wrapped row.
+    pub end_line: i32,
     pub end_col: usize,
 }
 
@@ -220,6 +222,8 @@ pub enum QuickSelectKind {
 pub struct QuickSelectMatch {
     pub row: usize,
     pub start_col: usize,
+    /// Below `row` when the match continues on a wrapped row.
+    pub end_row: usize,
     pub end_col: usize,
     pub text: String,
     pub label: String,

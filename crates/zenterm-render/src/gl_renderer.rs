@@ -699,8 +699,12 @@ impl TerminalRenderer {
                 }
                 let mx = ox as f32 + m.start_col as f32 * cw;
                 let my = oy as f32 + m.row as f32 * ch;
-                let mw_px = (m.end_col - m.start_col + 1) as f32 * cw;
-                push_quad_inst(&mut scratch.quads, mx, my, mw_px, ch, accent_sub);
+                for row in m.row..=m.end_row {
+                    let from = if row == m.row { m.start_col } else { 0 };
+                    let to = if row == m.end_row { m.end_col + 1 } else { snapshot.cols };
+                    let (x, y) = (ox as f32 + from as f32 * cw, oy as f32 + row as f32 * ch);
+                    push_quad_inst(&mut scratch.quads, x, y, (to - from) as f32 * cw, ch, accent_sub);
+                }
                 let label_w = m.label.len().max(1) as f32 * cw;
                 push_quad_inst(&mut scratch.quads, mx, my + 1.0, label_w, (ch - 2.0).max(4.0), accent_u8);
                 fonts.shape_label_into(&m.label, m.row, m.start_col, true, &mut scratch.qs_glyphs);
@@ -1059,6 +1063,9 @@ fn push_quad_inst(verts: &mut Vec<QuadInstance>, x: f32, y: f32, w: f32, h: f32,
     });
 }
 
+/// Text color of a cell. Text in an inactive pane fades towards the window
+/// shell, as cell backgrounds do. Fading it towards the cell's own background
+/// instead would make text on a colored background disappear.
 fn effective_fg(
     cell: &zenterm_vt::CellSnapshot,
     theme: &ThemePalette,
@@ -1071,7 +1078,7 @@ fn effective_fg(
     }
     if !is_focused && inactive_dim > 0.0 {
         let t = (inactive_dim * (theme.dim_fg_mix / 0.35)).clamp(0.0, 0.55);
-        fg = mix_rgb(fg, cell.bg, t);
+        fg = mix_rgb(fg, [theme.shell.r, theme.shell.g, theme.shell.b], t);
     }
     fg
 }
@@ -1132,4 +1139,52 @@ unsafe fn compile_program(
         return Err(format!("shader link error: {log}"));
     }
     Ok(prog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenterm_config::{AppearanceConfig, PasteConfig, RgbColor, SecurityConfig};
+    use zenterm_vt::TerminalSession;
+
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+        let lum = |c: [u8; 3]| {
+            let lin = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_on_colored_backgrounds_stays_readable_in_inactive_panes() {
+        let appearance = AppearanceConfig::default();
+        for theme in [ThemePalette::dark(&appearance), ThemePalette::light(&appearance)] {
+            let mut term =
+                TerminalSession::new(16, 16, 100, SecurityConfig::default(), PasteConfig::default());
+            for bg in 0..16 {
+                term.feed(format!("\x1b[{};1H", bg + 1).as_bytes());
+                for fg in 0..16 {
+                    term.feed(format!("\x1b[38;5;{fg};48;5;{bg}mx").as_bytes());
+                }
+            }
+            let RgbColor { r, g, b } = theme.shell;
+            for cell in &term.snapshot(&theme, None, None).cells {
+                let active = contrast(cell.fg, cell.bg);
+                let dimmed = contrast(
+                    effective_fg(cell, &theme, false, 0.35),
+                    mix_rgb(cell.bg, [r, g, b], 0.35),
+                );
+                assert!(
+                    active < 4.5 || dimmed >= 2.4,
+                    "{:?} on {:?}: {active:.2} drops to {dimmed:.2}",
+                    cell.fg,
+                    cell.bg
+                );
+            }
+        }
+    }
 }
