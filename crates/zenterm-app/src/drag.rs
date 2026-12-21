@@ -4,6 +4,8 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
 
 /// Share of the tab a pane docked at one of the tab's outer edges takes.
 pub const DOCK_FRACTION: f64 = 1.0 / 3.0;
@@ -77,6 +79,8 @@ thread_local! {
     static DRAG_REGISTRY: RefCell<HashMap<u64, DragPayload>> = RefCell::new(HashMap::new());
     static ACTIVE_DRAG_ID: Cell<Option<u64>> = const { Cell::new(None) };
     static NEXT_DRAG_ID: Cell<u64> = const { Cell::new(1) };
+    /// How many zenterm windows the drag is over: 0 or 1, briefly 2.
+    static OVER_WINDOWS: Cell<i32> = const { Cell::new(0) };
 }
 
 /// Stores `payload` for the drag about to start and returns its id and the
@@ -130,6 +134,53 @@ pub fn cancel_drag(id: u64) {
 pub fn peek_active_drag<R>(f: impl FnOnce(&DragPayload) -> R) -> Option<R> {
     let id = ACTIVE_DRAG_ID.with(|c| c.get())?;
     DRAG_REGISTRY.with(|r| r.borrow().get(&id).map(f))
+}
+
+/// How long after a drag was cancelled a release of Esc still means that Esc
+/// cancelled it.
+const ESC_GRACE: Duration = Duration::from_millis(200);
+
+/// Lets `released_outside` know when a drag is over `window`.
+pub fn watch_window(window: &impl IsA<gtk4::Widget>) {
+    let over = gtk4::DropControllerMotion::new();
+    over.connect_contains_pointer_notify(|c| {
+        OVER_WINDOWS.with(|n| n.set(n.get() + if c.contains_pointer() { 1 } else { -1 }));
+    });
+    window.add_controller(over);
+}
+
+/// Call this when a drag from `source` was cancelled. If it was let go outside
+/// every zenterm window, returns true and calls `f` once the drag has finished.
+///
+/// Wayland reports letting go over another app or the desktop exactly like
+/// pressing Esc. Only after Esc does the key's release reach our window.
+pub fn released_outside(
+    source: &gtk4::DragSource,
+    reason: gtk4::gdk::DragCancelReason,
+    f: impl FnOnce() + 'static,
+) -> bool {
+    use gtk4::gdk::DragCancelReason;
+    if reason == DragCancelReason::NoTarget {
+        glib::idle_add_local_once(f);
+        return true;
+    }
+    let root = source.widget().and_then(|w| w.root());
+    let (DragCancelReason::Error, true, Some(root)) = (reason, OVER_WINDOWS.with(Cell::get) == 0, root) else {
+        return false;
+    };
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let esc = Rc::new(Cell::new(false));
+    let esc_c = Rc::clone(&esc);
+    keys.connect_key_released(move |_, key, _, _| esc_c.set(esc_c.get() || key == gtk4::gdk::Key::Escape));
+    root.add_controller(keys.clone());
+    glib::timeout_add_local_once(ESC_GRACE, move || {
+        root.remove_controller(&keys);
+        if !esc.get() {
+            f();
+        }
+    });
+    true
 }
 
 /// Whether `page` is still one of `view`'s pages. Drops are applied after

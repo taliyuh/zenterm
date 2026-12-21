@@ -1713,6 +1713,7 @@ impl ZenWindow {
     }
 
     fn wire_window_events(&self) {
+        drag::watch_window(&self.window);
         let zw = self.clone();
         self.window.connect_is_active_notify(move |win| {
             let active = win.is_active();

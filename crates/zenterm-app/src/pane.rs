@@ -806,21 +806,9 @@ impl ZenPane {
         });
 
         let state_cancel = Rc::clone(&self.state);
-        let active_cancel = Rc::clone(&active_id);
-        drag_src.connect_drag_cancel(move |_, _, reason| {
-            if reason == gtk4::gdk::DragCancelReason::NoTarget {
-                if let Some(id) = active_cancel.take() {
-                    drag::cancel_drag(id);
-                }
-                let cb = state_cancel.borrow().on_tear_out_pane.clone();
-                if let Some(c) = cb {
-                    // Move the pane once the drag has finished: doing it now
-                    // would destroy the handle this drag started from.
-                    glib::idle_add_local_once(move || c());
-                    return true;
-                }
-            }
-            false
+        drag_src.connect_drag_cancel(move |src, _, reason| {
+            let cb = state_cancel.borrow().on_tear_out_pane.clone();
+            cb.is_some_and(|tear_out| drag::released_outside(src, reason, move || tear_out()))
         });
 
         let active_end = Rc::clone(&active_id);

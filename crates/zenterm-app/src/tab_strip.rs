@@ -1453,7 +1453,12 @@ impl ZenTabStrip {
         let entry_weak = rename_entry.downgrade();
         let lbl_weak = title_lbl.downgrade();
         let pop_weak = hover_popover.downgrade();
+        let timer_press = Rc::clone(&hover_timer);
         left_click.connect_pressed(move |gesture, n_press, _, _| {
+            // A card opening under a pressed button would end a drag before it starts.
+            if let Some(timer) = timer_press.take() {
+                timer.remove();
+            }
             if let Some(p) = pop_weak.upgrade() {
                 p.popdown();
             }
@@ -1694,36 +1699,21 @@ impl ZenTabStrip {
         });
         let strip_clone = self.clone();
         let page_clone = page.clone();
-        let active_drag_cancel = Rc::clone(&active_drag_id);
-        drag_source.connect_drag_cancel(move |_, _drag, reason| {
-            if reason == gtk4::gdk::DragCancelReason::NoTarget && strip_clone.tab_view.n_pages() > 1 {
-                if let Some(id) = active_drag_cancel.take() {
-                    if let Some(DragPayload::Tab {
-                        source_view,
-                        page,
-                        tree,
-                    }) = drag::take_drag(id)
-                    {
-                        if let Some(cb) = strip_clone.callbacks.borrow().clone() {
-                            // Detach once the drag has finished.
-                            glib::idle_add_local_once(move || {
-                                (cb.on_detach_to_new_window)(source_view, page, tree);
-                            });
-                            return true;
-                        }
-                    }
-                } else if let Some(cb) = strip_clone.callbacks.borrow().clone() {
-                    if let Some(tree) = (cb.on_get_tree)(&page_clone) {
-                        let view = strip_clone.tab_view.clone();
-                        let page = page_clone.clone();
-                        glib::idle_add_local_once(move || {
-                            (cb.on_detach_to_new_window)(view, page, tree);
-                        });
-                        return true;
+        drag_source.connect_drag_cancel(move |src, _, reason| {
+            let Some(cb) = strip_clone.callbacks.borrow().clone() else {
+                return false;
+            };
+            if strip_clone.tab_view.n_pages() <= 1 {
+                return false;
+            }
+            let (view, page) = (strip_clone.tab_view.clone(), page_clone.clone());
+            drag::released_outside(src, reason, move || {
+                if view.n_pages() > 1 && drag::view_has_page(&view, &page) {
+                    if let Some(tree) = (cb.on_get_tree)(&page) {
+                        (cb.on_detach_to_new_window)(view, page, tree);
                     }
                 }
-            }
-            false
+            })
         });
         let active_drag_end = Rc::clone(&active_drag_id);
         drag_source.connect_drag_end(move |_, _, _| {
@@ -1731,7 +1721,18 @@ impl ZenTabStrip {
                 drag::cancel_drag(id);
             }
         });
-        button.add_controller(drag_source);
+        button.add_controller(drag_source.clone());
+
+        // GTK starts a drag no sooner than 100 ms after the press, but the
+        // title bar moves the window at once. Take a quick drag away from it.
+        let quick_drag = gtk4::GestureDrag::new();
+        quick_drag.connect_drag_update(|g, dx, dy| {
+            if g.widget().is_some_and(|w| w.drag_check_threshold(0, 0, dx as i32, dy as i32)) {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+            }
+        });
+        button.add_controller(quick_drag.clone());
+        quick_drag.group_with(&drag_source);
 
         let pill = TabPillWidgets {
             page: page.clone(),
