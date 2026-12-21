@@ -254,7 +254,8 @@ fn poller_loop(epfd: OwnedFd, efd: Arc<OwnedFd>, rx: Receiver<PollerCmd>) {
 }
 
 pub struct PtyHandle {
-    controller: Arc<OwnedFd>,
+    /// `None` once closed.
+    controller: Option<Arc<OwnedFd>>,
     child: Mutex<Child>,
     poller_token: u64,
     rx: Option<Receiver<PtyOutput>>,
@@ -270,7 +271,7 @@ impl PtyHandle {
         let poller = global_poller()?;
         let poller_token = poller.register(Arc::clone(&controller), handler)?;
         Ok(Self {
-            controller,
+            controller: Some(controller),
             child: Mutex::new(child),
             poller_token,
             rx: None,
@@ -307,12 +308,15 @@ impl PtyHandle {
     }
 
     pub fn write_all(&self, mut data: &[u8]) -> std::io::Result<()> {
+        let Some(controller) = &self.controller else {
+            return Ok(());
+        };
         let timeout = Timespec {
             tv_sec: 0,
             tv_nsec: 50_000_000,
         };
         while !data.is_empty() {
-            match rustix_write(self.controller.as_fd(), data) {
+            match rustix_write(controller.as_fd(), data) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
@@ -322,7 +326,7 @@ impl PtyHandle {
                 Ok(n) => data = &data[n..],
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => {
-                    let mut pfd = [PollFd::new(&self.controller, PollFlags::OUT)];
+                    let mut pfd = [PollFd::new(controller, PollFlags::OUT)];
                     let _ = poll(&mut pfd, Some(&timeout));
                     continue;
                 }
@@ -333,17 +337,20 @@ impl PtyHandle {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+        let Some(controller) = &self.controller else {
+            return Ok(());
+        };
         let ws = Winsize {
             ws_row: rows.max(2),
             ws_col: cols.max(2),
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        tcsetwinsize(self.controller.as_fd(), ws).map_err(io_err)
+        tcsetwinsize(controller.as_fd(), ws).map_err(io_err)
     }
 
     pub fn foreground_pid(&self) -> Option<i32> {
-        tcgetpgrp(self.controller.as_fd())
+        tcgetpgrp(self.controller.as_ref()?.as_fd())
             .ok()
             .map(|p| p.as_raw_nonzero().get())
     }
@@ -352,7 +359,10 @@ impl PtyHandle {
     /// password prompts). Note that interactive line editors (Readline/ZLE/Fish)
     /// disable both ICANON and ECHO and echo input themselves.
     pub fn is_password_prompt(&self) -> bool {
-        tcgetattr(self.controller.as_fd())
+        let Some(controller) = &self.controller else {
+            return false;
+        };
+        tcgetattr(controller.as_fd())
             .map(|t| {
                 t.local_modes.contains(LocalModes::ICANON)
                     && !t.local_modes.contains(LocalModes::ECHO)
@@ -372,6 +382,10 @@ impl PtyHandle {
     }
 
     pub fn send_sighup(&self) {
+        // Once closed, the child is reaped and its pid may belong to another process.
+        if self.controller.is_none() {
+            return;
+        }
         if let Ok(guard) = self.child.lock() {
             if let Some(pid) = Pid::from_raw(guard.id() as i32) {
                 let _ = kill_process(pid, Signal::HUP);
@@ -380,12 +394,18 @@ impl PtyHandle {
     }
 }
 
-impl Drop for PtyHandle {
-    fn drop(&mut self) {
+impl PtyHandle {
+    /// Hangs up the child, closes the PTY and reaps the child, without waiting
+    /// for the handle to be dropped. Later calls do nothing.
+    pub fn close(&mut self) {
+        if self.controller.is_none() {
+            return;
+        }
         if let Ok(poller) = global_poller() {
             poller.unregister(self.poller_token);
         }
         self.send_sighup();
+        self.controller = None;
         // Reap the child so closed panes don't leave zombie processes behind.
         let Ok(child) = self.child.get_mut() else {
             return;
@@ -401,6 +421,12 @@ impl Drop for PtyHandle {
                     let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
                 }
             });
+    }
+}
+
+impl Drop for PtyHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

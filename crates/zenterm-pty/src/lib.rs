@@ -40,6 +40,37 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_pty_ends_and_reaps_the_child() {
+        let cfg = PtySpawnConfig {
+            program: PathBuf::from("/bin/sleep"),
+            args: vec!["1000".to_string()],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            env: Default::default(),
+        };
+        let mut pty = PtyHandle::spawn(cfg, || {}).expect("spawn pty");
+        let proc_dir = PathBuf::from(format!("/proc/{}", pty.child_pid()));
+        assert!(proc_dir.exists());
+
+        // The handle is still alive, but the child must be gone: a zombie
+        // would keep its /proc entry.
+        pty.close();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while proc_dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!proc_dir.exists(), "child still there");
+
+        // A closed handle is inert.
+        pty.close();
+        assert!(pty.write_all(b"x").is_ok());
+        assert!(pty.resize(100, 30).is_ok());
+        assert_eq!(pty.foreground_pid(), None);
+        assert!(!pty.is_password_prompt());
+    }
+
+    #[test]
     fn parses_docker_and_podman_argv() {
         let argv = vec![
             "docker".into(),
