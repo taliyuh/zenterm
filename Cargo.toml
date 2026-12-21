@@ -35,7 +35,7 @@ url = "2.5"
 base64 = "0.22"
 flate2 = "1.0"
 png = "0.17"
-rustix = { version = "1.1", features = ["pty", "termios", "process", "fs", "stdio"] }
+rustix = { version = "1.1", features = ["pty", "termios", "process", "fs", "stdio", "event"] }
 glow = "0.18"
 fontdb = "0.24"
 rustybuzz = "0.20"

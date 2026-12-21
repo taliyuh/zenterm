@@ -332,6 +332,10 @@ pub struct ZenTabStrip {
 const AUTOSCROLL_EDGE: f64 = 28.0;
 /// How far (px) the strip scrolls per 16 ms tick while autoscrolling.
 const AUTOSCROLL_STEP: f64 = 9.0;
+/// Padding around `row_box` inside the clipping `ScrolledWindow` viewport
+/// so `.zen-tab.selected`'s outer box-shadow renders unclipped.
+const TAB_SHADOW_PAD_X: i32 = 5;
+const TAB_SHADOW_PAD_Y: i32 = 7;
 
 /// Whether any non-selected tab still has a command whose spinner should
 /// animate (started, and not yet "quiet"). With `draw`, also redraws those.
@@ -413,11 +417,12 @@ impl ZenTabStrip {
         scroller.set_vexpand(false);
         scroller.set_hexpand(false);
         scroller.set_valign(gtk4::Align::Center);
-        scroller.set_min_content_height(28);
+        scroller.set_min_content_height(28 + TAB_SHADOW_PAD_Y * 2);
         scroller.set_propagate_natural_width(true);
         scroller.set_focusable(false);
 
         let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        row_box.add_css_class("zen-tab-row");
         row_box.set_valign(gtk4::Align::Center);
         scroller.set_child(Some(&row_box));
         container.set_child(Some(&scroller));
@@ -435,8 +440,9 @@ impl ZenTabStrip {
             };
             cr.set_source_rgba(0.04, 0.52, 1.0, 0.95);
             let bar_x = (x - 1.0).max(0.0);
-            let bar_h = (h as f64 - 4.0).max(4.0);
-            cr.rectangle(bar_x, 2.0, 2.5, bar_h);
+            let pad_y = TAB_SHADOW_PAD_Y as f64 + 2.0;
+            let bar_h = (h as f64 - pad_y * 2.0).max(4.0);
+            cr.rectangle(bar_x, pad_y, 2.5, bar_h);
             let _ = cr.fill();
         });
         container.add_overlay(&drop_indicator);
@@ -586,7 +592,7 @@ impl ZenTabStrip {
                 .filter(|&w| w > 300)
                 .map(|w| (w - 260).max(min_w))
                 .unwrap_or(600);
-            let gap_total = (n - 1) * 4;
+            let gap_total = (n - 1) * 4 + TAB_SHADOW_PAD_X * 2;
             ((avail - gap_total) / n).clamp(min_w, max_w)
         };
 
@@ -1068,7 +1074,11 @@ impl ZenTabStrip {
                 };
             };
             let hadj = strip.scroller.hadjustment();
-            let (left, right) = (b.x() as f64, (b.x() + b.width()) as f64);
+            let pad_x = TAB_SHADOW_PAD_X as f64;
+            let (left, right) = (
+                (b.x() as f64 - pad_x).max(0.0),
+                b.x() as f64 + b.width() as f64 + pad_x,
+            );
             let max = (hadj.upper() - hadj.page_size()).max(hadj.lower());
             // A tab wider than the strip shows its start.
             let next = hadj
@@ -1103,6 +1113,7 @@ impl ZenTabStrip {
         button.set_valign(gtk4::Align::Center);
 
         let icon_lbl = gtk4::Label::new(Some("\u{f489}"));
+        icon_lbl.add_css_class("zen-tab-icon");
         icon_lbl.set_width_request(16);
         icon_lbl.set_valign(gtk4::Align::Center);
 

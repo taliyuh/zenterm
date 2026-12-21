@@ -237,7 +237,7 @@ pub enum PaneDragModifier {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            scrollback_lines: 30_000,
+            scrollback_lines: 10_000,
             cursor_style: CursorStyleConfig::Bar,
             cursor_blink: true,
             visual_bell: true,

@@ -163,6 +163,34 @@ mod tests {
     }
 
     #[test]
+    fn search_handles_case_utf8_wide_multi_and_regex() {
+        let mut s = make_session();
+        s.feed("中foo BAR foo\r\nfoo_bar baz\r\n".as_bytes());
+
+        // Case-insensitive literal across wide CJK + multiple matches on one line
+        let q = SearchQuery { pattern: "FOO".into(), case_sensitive: false, regex: false, whole_word: false };
+        let m = s.search(&q).unwrap();
+        let coords: Vec<(i32, usize, usize)> = m.iter().map(|x| (x.line, x.start_col, x.end_col)).collect();
+        assert_eq!(coords, vec![(0, 2, 4), (0, 10, 12), (1, 0, 2)]);
+
+        // Case-sensitive literal
+        let q_cs = SearchQuery { pattern: "BAR".into(), case_sensitive: true, regex: false, whole_word: false };
+        let m_cs = s.search(&q_cs).unwrap();
+        assert_eq!(m_cs.len(), 1);
+        assert_eq!((m_cs[0].line, m_cs[0].start_col, m_cs[0].end_col), (0, 6, 8));
+
+        // Whole-word + regex (`中` is `\w`, so only standalone `foo` at col 10..=12 matches)
+        let q_ww = SearchQuery { pattern: "foo".into(), case_sensitive: false, regex: false, whole_word: true };
+        let m_ww = s.search(&q_ww).unwrap();
+        assert_eq!(m_ww.len(), 1);
+        assert_eq!((m_ww[0].line, m_ww[0].start_col, m_ww[0].end_col), (0, 10, 12));
+
+        let q_re = SearchQuery { pattern: r"ba[rz]".into(), case_sensitive: false, regex: true, whole_word: false };
+        let m_re = s.search(&q_re).unwrap();
+        assert_eq!(m_re.len(), 3); // BAR, bar, baz
+    }
+
+    #[test]
     fn snapshot_marks_search_highlights_on_exact_cells() {
         let mut s = make_session();
         s.feed(b"one two\r\nthree two\r\n");
@@ -171,11 +199,11 @@ mod tests {
         let matches = s.search(&q).unwrap();
         assert_eq!(matches.len(), 2);
         let snap = s.snapshot(&theme, Some(&matches), Some(1));
-        let hl: Vec<(usize, usize, bool)> = snap
+        let hl: Vec<(u16, u16, bool)> = snap
             .cells
             .iter()
-            .filter(|c| c.search_match)
-            .map(|c| (c.row, c.col, c.search_current))
+            .filter(|c| c.search_match())
+            .map(|c| (c.row, c.col, c.search_current()))
             .collect();
         assert_eq!(hl, vec![(0, 4, false), (0, 5, false), (0, 6, false), (1, 6, true), (1, 7, true), (1, 8, true)]);
     }
@@ -187,7 +215,7 @@ mod tests {
     }
 
     fn row_text(snap: &RenderSnapshot, row: usize) -> String {
-        snap.cells.iter().filter(|c| c.row == row).map(|c| c.c).collect::<String>()
+        snap.cells.iter().filter(|c| c.row as usize == row).map(|c| c.c).collect::<String>()
     }
 
     #[test]
@@ -205,7 +233,7 @@ mod tests {
         assert!(note.text.starts_with("took ") && note.text.ends_with("exit 2"), "{}", note.text);
         assert!(note.failed);
         // The anchor is invisible: not a hoverable/clickable link.
-        assert!(snap.cells.iter().all(|c| c.hyperlink_uri.is_none()));
+        assert!(snap.hyperlinks.is_empty());
         assert_eq!(s.hyperlink_at(0, note.row), None);
 
         // Push far more lines than the 50-line scrollback holds: the note must
@@ -367,8 +395,8 @@ mod tests {
             .find(|c| c.row == 0 && c.col == 0)
             .expect("inverted cell 'p'");
         assert_eq!(inv_cell.c, 'p');
-        assert!(inv_cell.flags.inverse);
-        assert!(!inv_cell.default_bg);
+        assert!(inv_cell.flags.inverse());
+        assert!(!inv_cell.default_bg());
         assert_eq!(inv_cell.bg, [theme.fg.r, theme.fg.g, theme.fg.b]);
         assert_eq!(inv_cell.fg, [theme.bg.r, theme.bg.g, theme.bg.b]);
 
@@ -378,8 +406,8 @@ mod tests {
             .find(|c| c.row == 0 && c.col == 7)
             .expect("normal cell 'o'");
         assert_eq!(norm_cell.c, 'o');
-        assert!(!norm_cell.flags.inverse);
-        assert!(norm_cell.default_bg);
+        assert!(!norm_cell.flags.inverse());
+        assert!(norm_cell.default_bg());
     }
 
     #[test]
@@ -417,4 +445,100 @@ mod tests {
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[?1049h");
         assert_eq!(s.current_prompt_input(), None);
     }
+
+    #[test]
+    fn fast_vt_path_matches_reference_alacritty_term() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::term::{Config as TermConfig, Term};
+        use alacritty_terminal::vte::ansi::Processor;
+
+        #[derive(Clone, Copy)]
+        struct Dims(usize, usize);
+        impl Dimensions for Dims {
+            fn total_lines(&self) -> usize { self.1 }
+            fn screen_lines(&self) -> usize { self.1 }
+            fn columns(&self) -> usize { self.0 }
+        }
+
+        let pieces: &[&[u8]] = &[
+            b"hello world ",
+            b"0123456789abcdef",
+            b"\r\n",
+            b"\r",
+            b"\n",
+            b"\t",
+            b"\x08",
+            b"\x1b[31m",
+            b"\x1b[1;38;2;10;20;30m",
+            b"\x1b[0m",
+            b"\x1b[2K",
+            b"\x1b[5G",
+            b"\x1b[4h",
+            b"\x1b[4l",
+            b"\x1b(0lqqk\x1b(B",
+            "\u{4E2D}\u{6587}".as_bytes(),
+            "\u{1F680} ".as_bytes(),
+            b"e\xcc\x81",
+            b"\x1b]8;id=1;https://example.com\x07link\x1b]8;;\x07",
+            b"end_of_line_wrap_padding_1234567890",
+        ];
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for case_idx in 0..220 {
+            let mut stream = Vec::new();
+            for _ in 0..45 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                stream.extend_from_slice(pieces[(seed % pieces.len() as u64) as usize]);
+            }
+
+            let mut sess = TerminalSession::new(40, 12, 200, SecurityConfig::default(), PasteConfig::default());
+            let mut fw = SecurityAndExtensionFilter::new(SecurityConfig::default());
+            let (sanitized, _) = fw.process(&stream);
+
+            let mut tcfg = TermConfig::default();
+            tcfg.scrolling_history = 200;
+            tcfg.osc52 = alacritty_terminal::term::Osc52::Disabled;
+            let mut ref_term = Term::new(tcfg, &Dims(40, 12), VoidListener);
+            let mut ref_proc: Processor = Processor::new();
+            ref_proc.advance(&mut ref_term, &sanitized);
+
+            // Feed in varying chunk sizes (including 1-byte and split-UTF8/CSI chunks).
+            let mut off = 0;
+            while off < stream.len() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let chunk_len = 1 + (seed as usize % 29);
+                let end = (off + chunk_len).min(stream.len());
+                sess.feed(&stream[off..end]);
+                off = end;
+            }
+
+            let g1 = sess.debug_grid();
+            let g2 = ref_term.grid();
+            assert_eq!(g1.history_size(), g2.history_size(), "history mismatch on case {case_idx}");
+            assert_eq!(g1.cursor.point, g2.cursor.point, "cursor point mismatch on case {case_idx}");
+            assert_eq!(g1.cursor.input_needs_wrap, g2.cursor.input_needs_wrap, "wrap flag mismatch on case {case_idx}");
+            let top = -(g1.history_size() as i32);
+            let bot = g1.screen_lines() as i32;
+            for l in top..bot {
+                use alacritty_terminal::index::{Column, Line};
+                let r1 = &g1[Line(l)];
+                let r2 = &g2[Line(l)];
+                for c in 0..g1.columns() {
+                    let c1 = &r1[Column(c)];
+                    let c2 = &r2[Column(c)];
+                    assert_eq!(
+                        (c1.c, c1.fg, c1.bg, c1.flags, &c1.extra),
+                        (c2.c, c2.fg, c2.bg, c2.flags, &c2.extra),
+                        "cell ({l}, {c}) mismatch on case {case_idx}"
+                    );
+                }
+            }
+        }
+    }
+
 }

@@ -1,6 +1,7 @@
 use crate::atlas::ShelfAtlas;
 use crate::font::{CellMetrics, DrawGlyph, FontEngine};
 use glow::HasContext;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use zenterm_config::{CursorStyleConfig, ThemePalette};
 use zenterm_vt::{CursorShape, QuickSelectMatch, RenderSnapshot};
@@ -20,36 +21,94 @@ pub struct PaneRenderState<'a> {
     pub ghost_text: Option<(usize, usize, &'a str)>,
 }
 
-/// Vertex layout for instanced colored quads (backgrounds, decorations, cursor, hints)
-/// and textured quads (monochrome R8 glyphs, color RGBA8 emoji).
-pub struct TerminalRenderer {
-    quad_program: glow::Program,
-    glyph_program: glow::Program,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    mono_tex: glow::Texture,
-    color_tex: glow::Texture,
-    mono_sync: AtlasSync,
-    color_sync: AtlasSync,
-    image_textures: HashMap<u64, glow::Texture>,
-    u_quad_viewport: Option<glow::UniformLocation>,
-    u_glyph_viewport: Option<glow::UniformLocation>,
-    u_glyph_is_color: Option<glow::UniformLocation>,
-    u_glyph_tex: Option<glow::UniformLocation>,
-    // Per-frame scratch buffers, kept to avoid reallocating every frame.
-    quad_verts: Vec<f32>,
-    mono_verts: Vec<f32>,
-    color_verts: Vec<f32>,
-    qs_mono_verts: Vec<f32>,
-    glyphs: Vec<DrawGlyph>,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuadInstance {
+    pos: [f32; 2],
+    size: [f32; 2],
+    color: [u8; 4],
 }
 
-/// What this renderer's GL texture currently holds of a (possibly shared) atlas.
+const _: () = assert!(std::mem::size_of::<QuadInstance>() == 20);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphInstance {
+    pos: [f32; 2],
+    size: [f32; 2],
+    uv_px: [u16; 4],
+    color: [u8; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GlyphInstance>() == 28);
+
+#[derive(Default)]
+struct RenderScratch {
+    quads: Vec<QuadInstance>,
+    mono: Vec<GlyphInstance>,
+    color: Vec<GlyphInstance>,
+    qs_mono: Vec<GlyphInstance>,
+    glyphs: Vec<DrawGlyph>,
+    qs_glyphs: Vec<DrawGlyph>,
+    row_overlays: Vec<QuadInstance>,
+    image_verts: Vec<GlyphInstance>,
+    note_colors: Vec<(usize, [u8; 4])>,
+}
+
+impl RenderScratch {
+    fn clear_for_frame(&mut self) {
+        self.quads.clear();
+        self.mono.clear();
+        self.color.clear();
+        self.qs_mono.clear();
+        self.glyphs.clear();
+        self.qs_glyphs.clear();
+        self.row_overlays.clear();
+        self.image_verts.clear();
+        self.note_colors.clear();
+    }
+}
+
+/// What a GL texture currently holds of a (possibly shared) atlas.
 #[derive(Debug, Clone, Copy, Default)]
 struct AtlasSync {
     epoch: u64,
     generation: u64,
     size: (u32, u32),
+}
+
+struct SharedTexEntry {
+    tex: glow::Texture,
+    sync: AtlasSync,
+    refs: usize,
+}
+
+thread_local! {
+    static RENDER_SCRATCH: RefCell<RenderScratch> = RefCell::new(RenderScratch::default());
+    static SHARED_ATLAS_TEX: RefCell<HashMap<u64, SharedTexEntry>> = RefCell::new(HashMap::new());
+}
+
+/// Instanced OpenGL renderer for colored quads (backgrounds, decorations, cursor, hints)
+/// and textured quads (monochrome R8 glyphs, color RGBA8 emoji, inline images).
+pub struct TerminalRenderer {
+    quad_program: glow::Program,
+    glyph_program: glow::Program,
+    quad_vao: glow::VertexArray,
+    quad_vbo: glow::Buffer,
+    glyph_vao: glow::VertexArray,
+    glyph_vbo: glow::Buffer,
+    mono_atlas_id: Option<u64>,
+    color_atlas_id: Option<u64>,
+    local_mono_tex: Option<glow::Texture>,
+    local_color_tex: Option<glow::Texture>,
+    local_mono_sync: AtlasSync,
+    local_color_sync: AtlasSync,
+    image_textures: HashMap<u64, glow::Texture>,
+    u_quad_viewport: Option<glow::UniformLocation>,
+    u_glyph_viewport: Option<glow::UniformLocation>,
+    u_glyph_tex_size: Option<glow::UniformLocation>,
+    u_glyph_is_color: Option<glow::UniformLocation>,
+    u_glyph_tex: Option<glow::UniformLocation>,
 }
 
 impl TerminalRenderer {
@@ -66,11 +125,14 @@ impl TerminalRenderer {
         let quad_vs = format!(
             "{header}
             layout (location = 0) in vec2 a_pos;
-            layout (location = 1) in vec4 a_color;
+            layout (location = 1) in vec2 a_size;
+            layout (location = 2) in vec4 a_color;
             uniform vec2 u_viewport;
             out vec4 v_color;
             void main() {{
-                vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
+                vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+                vec2 p = a_pos + corner * a_size;
+                vec2 ndc = (p / u_viewport) * 2.0 - 1.0;
                 ndc.y = -ndc.y;
                 gl_Position = vec4(ndc, 0.0, 1.0);
                 v_color = a_color;
@@ -88,16 +150,20 @@ impl TerminalRenderer {
         let glyph_vs = format!(
             "{header}
             layout (location = 0) in vec2 a_pos;
-            layout (location = 1) in vec2 a_uv;
-            layout (location = 2) in vec4 a_color;
+            layout (location = 1) in vec2 a_size;
+            layout (location = 2) in vec4 a_uv_px;
+            layout (location = 3) in vec4 a_color;
             uniform vec2 u_viewport;
+            uniform vec2 u_tex_size;
             out vec2 v_uv;
             out vec4 v_color;
             void main() {{
-                vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
+                vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+                vec2 p = a_pos + corner * a_size;
+                vec2 ndc = (p / u_viewport) * 2.0 - 1.0;
                 ndc.y = -ndc.y;
                 gl_Position = vec4(ndc, 0.0, 1.0);
-                v_uv = a_uv;
+                v_uv = (a_uv_px.xy + corner * a_uv_px.zw) / u_tex_size;
                 v_color = a_color;
             }}"
         );
@@ -124,30 +190,60 @@ impl TerminalRenderer {
         let quad_program = compile_program(gl, &quad_vs, &quad_fs)?;
         let glyph_program = compile_program(gl, &glyph_vs, &glyph_fs)?;
 
-        let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
-        let mono_tex = create_texture(gl)?;
-        let color_tex = create_texture(gl)?;
+        let quad_vao = gl.create_vertex_array()?;
+        let quad_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(quad_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
+        let q_stride = std::mem::size_of::<QuadInstance>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, q_stride, 0);
+        gl.vertex_attrib_divisor(0, 1);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, q_stride, 8);
+        gl.vertex_attrib_divisor(1, 1);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, true, q_stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+
+        let glyph_vao = gl.create_vertex_array()?;
+        let glyph_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(glyph_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(glyph_vbo));
+        let g_stride = std::mem::size_of::<GlyphInstance>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, g_stride, 0);
+        gl.vertex_attrib_divisor(0, 1);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, g_stride, 8);
+        gl.vertex_attrib_divisor(1, 1);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_SHORT, false, g_stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, g_stride, 24);
+        gl.vertex_attrib_divisor(3, 1);
+
+        gl.bind_vertex_array(None);
 
         Ok(Self {
             u_quad_viewport: gl.get_uniform_location(quad_program, "u_viewport"),
             u_glyph_viewport: gl.get_uniform_location(glyph_program, "u_viewport"),
+            u_glyph_tex_size: gl.get_uniform_location(glyph_program, "u_tex_size"),
             u_glyph_is_color: gl.get_uniform_location(glyph_program, "u_is_color"),
             u_glyph_tex: gl.get_uniform_location(glyph_program, "u_tex"),
             quad_program,
             glyph_program,
-            vao,
-            vbo,
-            mono_tex,
-            color_tex,
-            mono_sync: AtlasSync::default(),
-            color_sync: AtlasSync::default(),
+            quad_vao,
+            quad_vbo,
+            glyph_vao,
+            glyph_vbo,
+            mono_atlas_id: None,
+            color_atlas_id: None,
+            local_mono_tex: None,
+            local_color_tex: None,
+            local_mono_sync: AtlasSync::default(),
+            local_color_sync: AtlasSync::default(),
             image_textures: HashMap::new(),
-            quad_verts: Vec::new(),
-            mono_verts: Vec::new(),
-            color_verts: Vec::new(),
-            qs_mono_verts: Vec::new(),
-            glyphs: Vec::new(),
         })
     }
 
@@ -156,10 +252,22 @@ impl TerminalRenderer {
     pub unsafe fn destroy(&self, gl: &glow::Context) {
         gl.delete_program(self.quad_program);
         gl.delete_program(self.glyph_program);
-        gl.delete_vertex_array(self.vao);
-        gl.delete_buffer(self.vbo);
-        gl.delete_texture(self.mono_tex);
-        gl.delete_texture(self.color_tex);
+        gl.delete_vertex_array(self.quad_vao);
+        gl.delete_buffer(self.quad_vbo);
+        gl.delete_vertex_array(self.glyph_vao);
+        gl.delete_buffer(self.glyph_vbo);
+        if let Some(id) = self.mono_atlas_id {
+            release_shared_atlas_tex(gl, id);
+        }
+        if let Some(id) = self.color_atlas_id {
+            release_shared_atlas_tex(gl, id);
+        }
+        if let Some(tex) = self.local_mono_tex {
+            gl.delete_texture(tex);
+        }
+        if let Some(tex) = self.local_color_tex {
+            gl.delete_texture(tex);
+        }
         for &tex in self.image_textures.values() {
             gl.delete_texture(tex);
         }
@@ -217,12 +325,13 @@ impl TerminalRenderer {
         let clear_rgb = snapshot
             .edge_bg
             .unwrap_or([theme.bg.r, theme.bg.g, theme.bg.b]);
-        let clear_rgb = if !state.is_focused && state.inactive_dim > 0.0 {
-            mix_rgb(
-                clear_rgb,
-                [theme.shell.r, theme.shell.g, theme.shell.b],
-                state.inactive_dim * theme.dim_bg_mix / 0.35,
-            )
+        let dim_t = if !state.is_focused && state.inactive_dim > 0.0 {
+            Some((state.inactive_dim * (theme.dim_bg_mix / 0.35)).clamp(0.0, 0.7))
+        } else {
+            None
+        };
+        let clear_rgb = if let Some(t) = dim_t {
+            mix_rgb(clear_rgb, [theme.shell.r, theme.shell.g, theme.shell.b], t)
         } else {
             clear_rgb
         };
@@ -234,108 +343,168 @@ impl TerminalRenderer {
         );
         gl.clear(glow::COLOR_BUFFER_BIT);
 
-        let mut quad_verts = std::mem::take(&mut self.quad_verts);
-        let mut mono_verts = std::mem::take(&mut self.mono_verts);
-        let mut color_verts = std::mem::take(&mut self.color_verts);
-        let mut qs_mono_verts = std::mem::take(&mut self.qs_mono_verts);
-        let mut shaped_glyphs = std::mem::take(&mut self.glyphs);
-        quad_verts.clear();
-        mono_verts.clear();
-        color_verts.clear();
-        qs_mono_verts.clear();
-        shaped_glyphs.clear();
+        let mut scratch = RENDER_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().map(|mut g| std::mem::take(&mut *g)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        scratch.clear_for_frame();
 
         let cw = metrics.cell_width as f32;
         let ch = metrics.cell_height as f32;
+        let sel_u8 = if state.is_focused {
+            rgba_u8(theme.selection_bg.to_f32_array())
+        } else {
+            rgba_u8(theme.selection_bg_inactive.to_f32_array())
+        };
+        let sc = theme.search_current_bg.to_f32_array();
+        let sc_u8 = rgba_u8([sc[0], sc[1], sc[2], 0.92]);
+        let sm_u8 = rgba_u8(theme.search_match.to_f32_array());
+        let link_u = theme.link_underline.to_f32_array();
+        let link_u8 = rgba_u8([link_u[0], link_u[1], link_u[2], 1.0]);
+        let uy_off = metrics.baseline as f32 + metrics.underline_offset as f32;
+        let ut = metrics.underline_thickness as f32;
+        let sy_off = metrics.baseline as f32 - ch * 0.28;
+        let dim_shell = [theme.shell.r, theme.shell.g, theme.shell.b];
 
-        // 1. Cell backgrounds, selections, search highlights, underlines
-        for cell in &snapshot.cells {
-            let x = ox as f32 + cell.col as f32 * cw;
-            let y = oy as f32 + cell.row as f32 * ch;
-
-            let mut bg = cell.bg;
-            if !state.is_focused && state.inactive_dim > 0.0 {
-                bg = mix_rgb(
-                    bg,
-                    [theme.shell.r, theme.shell.g, theme.shell.b],
-                    (state.inactive_dim * (theme.dim_bg_mix / 0.35)).clamp(0.0, 0.7),
-                );
-            }
-            if !cell.default_bg || !state.is_focused {
-                push_quad(
-                    &mut quad_verts,
-                    x,
-                    y,
-                    cw,
-                    ch,
-                    [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0, 1.0],
-                );
-            }
-
-            if cell.selected {
-                let sel = if state.is_focused {
-                    theme.selection_bg.to_f32_array()
-                } else {
-                    theme.selection_bg_inactive.to_f32_array()
-                };
-                push_quad(&mut quad_verts, x, y, cw, ch, sel);
-            } else if cell.search_current {
-                let sc = theme.search_current_bg.to_f32_array();
-                push_quad(&mut quad_verts, x, y, cw, ch, [sc[0], sc[1], sc[2], 0.92]);
-            } else if cell.search_match {
-                push_quad(&mut quad_verts, x, y, cw, ch, theme.search_match.to_f32_array());
-            }
-
-            let fg = effective_fg(cell, theme, state.is_focused, state.inactive_dim);
-            let fg_f = [fg[0] as f32 / 255.0, fg[1] as f32 / 255.0, fg[2] as f32 / 255.0, 1.0];
-
-            // Underlines & hyperlink hover
-            let is_hovered_link = cell
-                .hyperlink_uri
-                .as_deref()
-                .is_some_and(|u| state.hovered_link == Some(u));
-            if cell.flags.underline
-                || cell.flags.double_underline
-                || cell.flags.undercurl
-                || cell.flags.dotted_underline
-                || cell.flags.dashed_underline
-                || is_hovered_link
-            {
-                let uy = y + metrics.baseline as f32 + metrics.underline_offset as f32;
-                let ut = metrics.underline_thickness as f32;
-                let ucolor = if is_hovered_link && state.ctrl_held {
-                    let a = theme.link_underline.to_f32_array();
-                    [a[0], a[1], a[2], 1.0]
-                } else {
-                    fg_f
-                };
-                push_quad(&mut quad_verts, x, uy.min(y + ch - ut), cw, ut, ucolor);
-            }
-
-            if cell.flags.strikeout {
-                let sy = y + metrics.baseline as f32 - ch * 0.28;
-                push_quad(&mut quad_verts, x, sy, cw, metrics.underline_thickness as f32, fg_f);
-            }
-        }
-
-        // 2. Shape & rasterize visible rows into atlases. Snapshot cells are in
-        // row-major order, so each row is a contiguous slice.
-        let mut base = 0usize;
+        // 1. Cell backgrounds (span-merged, skipping clear_rgb), selections, search, decorations
+        let mut cell_base = 0usize;
         for row_cells in snapshot.cells.chunk_by(|a, b| a.row == b.row) {
-            if row_cells[0].row < snapshot.rows {
-                let before = shaped_glyphs.len();
-                fonts.shape_row_into(row_cells, &mut shaped_glyphs);
-                for g in &mut shaped_glyphs[before..] {
-                    g.cell_idx += base;
+            let row = row_cells[0].row;
+            let y = oy as f32 + row as f32 * ch;
+            let mut bg_span: Option<(u16, u16, [u8; 3])> = None;
+            let mut ov_span: Option<(u16, u16, [u8; 4])> = None;
+
+            for (offset, cell) in row_cells.iter().enumerate() {
+                let cell_idx = cell_base + offset;
+                let col = cell.col;
+                let bg = if let Some(t) = dim_t {
+                    mix_rgb(cell.bg, dim_shell, t)
+                } else {
+                    cell.bg
+                };
+
+                if bg != clear_rgb {
+                    match bg_span {
+                        Some((s, e, rgb)) if col == e && rgb == bg => {
+                            bg_span = Some((s, e + 1, rgb));
+                        }
+                        Some((s, e, rgb)) => {
+                            scratch.quads.push(QuadInstance {
+                                pos: [ox as f32 + s as f32 * cw, y],
+                                size: [(e - s) as f32 * cw, ch],
+                                color: [rgb[0], rgb[1], rgb[2], 255],
+                            });
+                            bg_span = Some((col, col + 1, bg));
+                        }
+                        None => bg_span = Some((col, col + 1, bg)),
+                    }
+                } else if let Some((s, e, rgb)) = bg_span.take() {
+                    scratch.quads.push(QuadInstance {
+                        pos: [ox as f32 + s as f32 * cw, y],
+                        size: [(e - s) as f32 * cw, ch],
+                        color: [rgb[0], rgb[1], rgb[2], 255],
+                    });
+                }
+
+                let overlay = if cell.selected() {
+                    Some(sel_u8)
+                } else if cell.search_current() {
+                    Some(sc_u8)
+                } else if cell.search_match() {
+                    Some(sm_u8)
+                } else {
+                    None
+                };
+
+                if let Some(ov_col) = overlay {
+                    match ov_span {
+                        Some((s, e, c)) if col == e && c == ov_col => {
+                            ov_span = Some((s, e + 1, c));
+                        }
+                        Some((s, e, c)) => {
+                            scratch.row_overlays.push(QuadInstance {
+                                pos: [ox as f32 + s as f32 * cw, y],
+                                size: [(e - s) as f32 * cw, ch],
+                                color: c,
+                            });
+                            ov_span = Some((col, col + 1, ov_col));
+                        }
+                        None => ov_span = Some((col, col + 1, ov_col)),
+                    }
+                } else if let Some((s, e, c)) = ov_span.take() {
+                    scratch.row_overlays.push(QuadInstance {
+                        pos: [ox as f32 + s as f32 * cw, y],
+                        size: [(e - s) as f32 * cw, ch],
+                        color: c,
+                    });
+                }
+
+                let is_hovered_link = cell.has_hyperlink()
+                    && state
+                        .hovered_link
+                        .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h));
+                let has_underline = cell.flags.any_underline() || is_hovered_link;
+                let has_strike = cell.flags.strikeout();
+
+                if has_underline || has_strike {
+                    let x = ox as f32 + col as f32 * cw;
+                    let fg = effective_fg(cell, theme, state.is_focused, state.inactive_dim);
+                    let fg_u8 = [fg[0], fg[1], fg[2], 255];
+                    if has_underline {
+                        let ucolor = if is_hovered_link && state.ctrl_held {
+                            link_u8
+                        } else {
+                            fg_u8
+                        };
+                        scratch.row_overlays.push(QuadInstance {
+                            pos: [x, (y + uy_off).min(y + ch - ut)],
+                            size: [cw, ut],
+                            color: ucolor,
+                        });
+                    }
+                    if has_strike {
+                        scratch.row_overlays.push(QuadInstance {
+                            pos: [x, y + sy_off],
+                            size: [cw, ut],
+                            color: fg_u8,
+                        });
+                    }
                 }
             }
-            base += row_cells.len();
+
+            if let Some((s, e, rgb)) = bg_span {
+                scratch.quads.push(QuadInstance {
+                    pos: [ox as f32 + s as f32 * cw, y],
+                    size: [(e - s) as f32 * cw, ch],
+                    color: [rgb[0], rgb[1], rgb[2], 255],
+                });
+            }
+            if let Some((s, e, c)) = ov_span {
+                scratch.row_overlays.push(QuadInstance {
+                    pos: [ox as f32 + s as f32 * cw, y],
+                    size: [(e - s) as f32 * cw, ch],
+                    color: c,
+                });
+            }
+            if !scratch.row_overlays.is_empty() {
+                scratch.quads.append(&mut scratch.row_overlays);
+            }
+
+            // 2. Shape & rasterize visible rows into atlases.
+            if (row as usize) < snapshot.rows {
+                let before = scratch.glyphs.len();
+                fonts.shape_row_into(snapshot, cell_base, row_cells.len(), &mut scratch.glyphs);
+                for g in &mut scratch.glyphs[before..] {
+                    g.cell_idx += cell_base;
+                }
+            }
+            cell_base += row_cells.len();
         }
 
         // Command-duration notes, right-aligned on their prompt line, drawn only
         // where that part of the line is empty (never over text or a TUI).
-        let note_start = shaped_glyphs.len();
-        let mut note_colors: Vec<(usize, [f32; 4])> = Vec::new();
+        let note_start = scratch.glyphs.len();
         if !snapshot.alt_screen && snapshot.cells.len() == snapshot.cols * snapshot.rows {
             for note in &snapshot.annotations {
                 let len = note.text.chars().count();
@@ -348,20 +517,20 @@ impl TerminalRenderer {
                 let row_cells = &snapshot.cells[note.row * snapshot.cols..(note.row + 1) * snapshot.cols];
                 let free = row_cells[start_col - 2..].iter().all(|c| {
                     (c.c == ' ' || c.c == '\0')
-                        && c.zerowidth.is_empty()
-                        && c.default_bg
-                        && !c.selected
-                        && !c.search_match
+                        && !c.has_zerowidth()
+                        && c.default_bg()
+                        && !c.selected()
+                        && !c.search_match()
                 });
                 if !free {
                     continue;
                 }
                 let base = if note.failed { theme.error.dot } else { theme.fg };
                 let rgb = mix_rgb([base.r, base.g, base.b], [theme.bg.r, theme.bg.g, theme.bg.b], 0.5);
-                let color = [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0];
-                let before = shaped_glyphs.len();
-                fonts.shape_label_into(&note.text, note.row, start_col, false, &mut shaped_glyphs);
-                note_colors.push((shaped_glyphs.len() - before, color));
+                let color = [rgb[0], rgb[1], rgb[2], 255];
+                let before = scratch.glyphs.len();
+                fonts.shape_label_into(&note.text, note.row, start_col, false, &mut scratch.glyphs);
+                scratch.note_colors.push((scratch.glyphs.len() - before, color));
             }
         }
 
@@ -382,50 +551,44 @@ impl TerminalRenderer {
                         [theme.bg.r, theme.bg.g, theme.bg.b],
                         0.58,
                     );
-                    let color = [
-                        rgb[0] as f32 / 255.0,
-                        rgb[1] as f32 / 255.0,
-                        rgb[2] as f32 / 255.0,
-                        1.0,
-                    ];
-                    let before = shaped_glyphs.len();
-                    fonts.shape_label_into(&clipped, grow, gcol, false, &mut shaped_glyphs);
-                    note_colors.push((shaped_glyphs.len() - before, color));
+                    let color = [rgb[0], rgb[1], rgb[2], 255];
+                    let before = scratch.glyphs.len();
+                    fonts.shape_label_into(&clipped, grow, gcol, false, &mut scratch.glyphs);
+                    scratch.note_colors.push((scratch.glyphs.len() - before, color));
                 }
             }
         }
 
-        // Upload only the atlas rows that changed
-        self.sync_atlases(gl, fonts);
+        // Upload only the atlas rows that changed (sharing GL textures across panes)
+        let (mono_tex, color_tex) = self.sync_atlases(gl, fonts);
 
         let mw = fonts.mono_atlas.width.max(1) as f32;
         let mh = fonts.mono_atlas.height.max(1) as f32;
         let colw = fonts.color_atlas.width.max(1) as f32;
         let colh = fonts.color_atlas.height.max(1) as f32;
 
-        let mut note_iter = note_colors.iter().flat_map(|&(n, c)| std::iter::repeat_n(c, n));
-        for (gi, g) in shaped_glyphs.iter().enumerate() {
+        let mut note_iter = scratch.note_colors.iter().flat_map(|&(n, c)| std::iter::repeat_n(c, n));
+        for (gi, g) in scratch.glyphs.iter().enumerate() {
             if gi >= note_start {
                 let Some(color) = note_iter.next() else { break };
                 let gx = ox as f32 + g.col as f32 * cw + g.entry.bearing_x as f32;
                 let gy = oy as f32 + g.row as f32 * ch + metrics.baseline as f32 - g.entry.bearing_y as f32;
-                let (atlas_w, atlas_h, verts) = if g.entry.is_color {
-                    (colw, colh, &mut color_verts)
-                } else {
-                    (mw, mh, &mut mono_verts)
-                };
-                push_tex_quad(
-                    verts,
-                    gx,
-                    gy,
-                    g.entry.width as f32,
-                    g.entry.height as f32,
-                    g.entry.x as f32 / atlas_w,
-                    g.entry.y as f32 / atlas_h,
-                    (g.entry.x + g.entry.width) as f32 / atlas_w,
-                    (g.entry.y + g.entry.height) as f32 / atlas_h,
+                let inst = GlyphInstance {
+                    pos: [gx, gy],
+                    size: [g.entry.width as f32, g.entry.height as f32],
+                    uv_px: [
+                        g.entry.x as u16,
+                        g.entry.y as u16,
+                        g.entry.width as u16,
+                        g.entry.height as u16,
+                    ],
                     color,
-                );
+                };
+                if g.entry.is_color {
+                    scratch.color.push(inst);
+                } else {
+                    scratch.mono.push(inst);
+                }
                 continue;
             }
             if g.entry.width == 0 || g.entry.height == 0 {
@@ -433,7 +596,7 @@ impl TerminalRenderer {
             }
             let cell = snapshot.cells.get(g.cell_idx);
             let fg = if let Some(c) = cell {
-                if c.search_current {
+                if c.search_current() {
                     [
                         theme.search_current_fg.r,
                         theme.search_current_fg.g,
@@ -448,23 +611,26 @@ impl TerminalRenderer {
 
             let gx = ox as f32 + g.col as f32 * cw + g.entry.bearing_x as f32;
             let gy = oy as f32 + g.row as f32 * ch + metrics.baseline as f32 - g.entry.bearing_y as f32;
-            let gw = g.entry.width as f32;
-            let gh = g.entry.height as f32;
-
-            let col_f = [fg[0] as f32 / 255.0, fg[1] as f32 / 255.0, fg[2] as f32 / 255.0, 1.0];
-
-            if g.entry.is_color {
-                let u0 = g.entry.x as f32 / colw;
-                let v0 = g.entry.y as f32 / colh;
-                let u1 = (g.entry.x + g.entry.width) as f32 / colw;
-                let v1 = (g.entry.y + g.entry.height) as f32 / colh;
-                push_tex_quad(&mut color_verts, gx, gy, gw, gh, u0, v0, u1, v1, [1.0; 4]);
+            let color = if g.entry.is_color {
+                [255, 255, 255, 255]
             } else {
-                let u0 = g.entry.x as f32 / mw;
-                let v0 = g.entry.y as f32 / mh;
-                let u1 = (g.entry.x + g.entry.width) as f32 / mw;
-                let v1 = (g.entry.y + g.entry.height) as f32 / mh;
-                push_tex_quad(&mut mono_verts, gx, gy, gw, gh, u0, v0, u1, v1, col_f);
+                [fg[0], fg[1], fg[2], 255]
+            };
+            let inst = GlyphInstance {
+                pos: [gx, gy],
+                size: [g.entry.width as f32, g.entry.height as f32],
+                uv_px: [
+                    g.entry.x as u16,
+                    g.entry.y as u16,
+                    g.entry.width as u16,
+                    g.entry.height as u16,
+                ],
+                color,
+            };
+            if g.entry.is_color {
+                scratch.color.push(inst);
+            } else {
+                scratch.mono.push(inst);
             }
         }
 
@@ -473,16 +639,16 @@ impl TerminalRenderer {
             let cx = ox as f32 + snapshot.cursor.col as f32 * cw;
             let cy = oy as f32 + snapshot.cursor.row as f32 * ch;
             let cur_col = theme.cursor.to_f32_array();
-            let cc = [cur_col[0], cur_col[1], cur_col[2], 1.0];
+            let cc = rgba_u8([cur_col[0], cur_col[1], cur_col[2], 1.0]);
 
             if !state.window_focused || !state.is_focused {
                 let fg_c = theme.fg.to_f32_array();
-                let hollow = [fg_c[0], fg_c[1], fg_c[2], 0.50];
+                let hollow = rgba_u8([fg_c[0], fg_c[1], fg_c[2], 0.50]);
                 let t = (1.0 * scale_factor as f32).round().max(1.0);
-                push_quad(&mut quad_verts, cx, cy, cw, t, hollow);
-                push_quad(&mut quad_verts, cx, cy + ch - t, cw, t, hollow);
-                push_quad(&mut quad_verts, cx, cy, t, ch, hollow);
-                push_quad(&mut quad_verts, cx + cw - t, cy, t, ch, hollow);
+                push_quad_inst(&mut scratch.quads, cx, cy, cw, t, hollow);
+                push_quad_inst(&mut scratch.quads, cx, cy + ch - t, cw, t, hollow);
+                push_quad_inst(&mut scratch.quads, cx, cy, t, ch, hollow);
+                push_quad_inst(&mut scratch.quads, cx + cw - t, cy, t, ch, hollow);
             } else {
                 let effective_shape = match snapshot.cursor.shape {
                     CursorShape::Block if state.cursor_style_override == CursorStyleConfig::Bar => CursorShape::Beam,
@@ -492,31 +658,41 @@ impl TerminalRenderer {
                 match effective_shape {
                     CursorShape::Beam => {
                         let w = (2.0 * scale_factor as f32).round().max(2.0);
-                        push_quad(&mut quad_verts, cx, cy, w, ch, cc);
+                        push_quad_inst(&mut scratch.quads, cx, cy, w, ch, cc);
                     }
                     CursorShape::Underline => {
                         let h = (2.0 * scale_factor as f32).round().max(2.0);
-                        push_quad(&mut quad_verts, cx, cy + ch - h, cw, h, cc);
+                        push_quad_inst(&mut scratch.quads, cx, cy + ch - h, cw, h, cc);
                     }
                     CursorShape::Block => {
-                        push_quad(&mut quad_verts, cx, cy, cw, ch, [cur_col[0], cur_col[1], cur_col[2], 0.88]);
+                        push_quad_inst(
+                            &mut scratch.quads,
+                            cx,
+                            cy,
+                            cw,
+                            ch,
+                            rgba_u8([cur_col[0], cur_col[1], cur_col[2], 0.88]),
+                        );
                     }
                     CursorShape::HollowBlock => {
                         let t = (1.5 * scale_factor as f32).round().max(1.0);
-                        push_quad(&mut quad_verts, cx, cy, cw, t, cc);
-                        push_quad(&mut quad_verts, cx, cy + ch - t, cw, t, cc);
-                        push_quad(&mut quad_verts, cx, cy, t, ch, cc);
-                        push_quad(&mut quad_verts, cx + cw - t, cy, t, ch, cc);
+                        push_quad_inst(&mut scratch.quads, cx, cy, cw, t, cc);
+                        push_quad_inst(&mut scratch.quads, cx, cy + ch - t, cw, t, cc);
+                        push_quad_inst(&mut scratch.quads, cx, cy, t, ch, cc);
+                        push_quad_inst(&mut scratch.quads, cx + cw - t, cy, t, ch, cc);
                     }
                     CursorShape::Hidden => {}
                 }
             }
         }
 
-        // 4. QuickSelect overlay (dim + match backgrounds + hint badges + crisp hint glyphs)
+        // 4. QuickSelect overlay
+        let mut qs_mono_tex = mono_tex;
         if let Some((qs_matches, typed_prefix)) = state.quick_select {
-            push_quad(&mut quad_verts, 0.0, 0.0, vw, vh, [0.0, 0.0, 0.0, 0.35]);
-            let mut qs_glyphs = Vec::new();
+            push_quad_inst(&mut scratch.quads, 0.0, 0.0, vw, vh, rgba_u8([0.0, 0.0, 0.0, 0.35]));
+            let accent_sub = rgba_u8(theme.accent_subtle.to_f32_array());
+            let ac = theme.accent.to_f32_array();
+            let accent_u8 = rgba_u8([ac[0], ac[1], ac[2], 1.0]);
             for m in qs_matches {
                 if !m.label.starts_with(typed_prefix) {
                     continue;
@@ -524,54 +700,50 @@ impl TerminalRenderer {
                 let mx = ox as f32 + m.start_col as f32 * cw;
                 let my = oy as f32 + m.row as f32 * ch;
                 let mw_px = (m.end_col - m.start_col + 1) as f32 * cw;
-                push_quad(
-                    &mut quad_verts,
-                    mx,
-                    my,
-                    mw_px,
-                    ch,
-                    theme.accent_subtle.to_f32_array(),
-                );
+                push_quad_inst(&mut scratch.quads, mx, my, mw_px, ch, accent_sub);
                 let label_w = m.label.len().max(1) as f32 * cw;
-                let ac = theme.accent.to_f32_array();
-                push_quad(
-                    &mut quad_verts,
-                    mx,
-                    my + 1.0,
-                    label_w,
-                    (ch - 2.0).max(4.0),
-                    [ac[0], ac[1], ac[2], 1.0],
-                );
-                qs_glyphs.extend(fonts.shape_hint_label(&m.label, m.row, m.start_col));
+                push_quad_inst(&mut scratch.quads, mx, my + 1.0, label_w, (ch - 2.0).max(4.0), accent_u8);
+                fonts.shape_label_into(&m.label, m.row, m.start_col, true, &mut scratch.qs_glyphs);
             }
-            self.sync_atlases(gl, fonts);
-            let mw2 = fonts.mono_atlas.width.max(1) as f32;
-            let mh2 = fonts.mono_atlas.height.max(1) as f32;
-            for g in &qs_glyphs {
+            let (m_tex2, _) = self.sync_atlases(gl, fonts);
+            qs_mono_tex = m_tex2;
+            for g in &scratch.qs_glyphs {
                 let gx = ox as f32 + g.col as f32 * cw + g.entry.bearing_x as f32;
                 let gy = oy as f32 + g.row as f32 * ch + metrics.baseline as f32 - g.entry.bearing_y as f32;
-                let gw = g.entry.width as f32;
-                let gh = g.entry.height as f32;
-                let u0 = g.entry.x as f32 / mw2;
-                let v0 = g.entry.y as f32 / mh2;
-                let u1 = (g.entry.x + g.entry.width) as f32 / mw2;
-                let v1 = (g.entry.y + g.entry.height) as f32 / mh2;
-                push_tex_quad(&mut qs_mono_verts, gx, gy, gw, gh, u0, v0, u1, v1, [1.0, 1.0, 1.0, 1.0]);
+                scratch.qs_mono.push(GlyphInstance {
+                    pos: [gx, gy],
+                    size: [g.entry.width as f32, g.entry.height as f32],
+                    uv_px: [
+                        g.entry.x as u16,
+                        g.entry.y as u16,
+                        g.entry.width as u16,
+                        g.entry.height as u16,
+                    ],
+                    color: [255, 255, 255, 255],
+                });
             }
         }
 
         // Draw buffers
-        self.draw_quads(gl, vw, vh, &quad_verts);
-        self.draw_inline_images(gl, vw, vh, ox as f32, oy as f32, cw, ch, &snapshot.images);
-        self.draw_textured(gl, vw, vh, self.mono_tex, false, &mono_verts);
-        self.draw_textured(gl, vw, vh, self.color_tex, true, &color_verts);
-        self.draw_textured(gl, vw, vh, self.mono_tex, false, &qs_mono_verts);
+        self.draw_quads(gl, vw, vh, &scratch.quads);
+        self.draw_inline_images(gl, vw, vh, ox as f32, oy as f32, cw, ch, &snapshot.images, &mut scratch.image_verts);
+        if let Some(tex) = mono_tex {
+            self.draw_textured(gl, vw, vh, mw, mh, tex, false, &scratch.mono);
+        }
+        if let Some(tex) = color_tex {
+            self.draw_textured(gl, vw, vh, colw, colh, tex, true, &scratch.color);
+        }
+        if let Some(tex) = qs_mono_tex {
+            let mw2 = fonts.mono_atlas.width.max(1) as f32;
+            let mh2 = fonts.mono_atlas.height.max(1) as f32;
+            self.draw_textured(gl, vw, vh, mw2, mh2, tex, false, &scratch.qs_mono);
+        }
 
-        self.quad_verts = quad_verts;
-        self.mono_verts = mono_verts;
-        self.color_verts = color_verts;
-        self.qs_mono_verts = qs_mono_verts;
-        self.glyphs = shaped_glyphs;
+        let _ = RENDER_SCRATCH.try_with(|cell| {
+            if let Ok(mut dst) = cell.try_borrow_mut() {
+                *dst = scratch;
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -585,6 +757,7 @@ impl TerminalRenderer {
         cw: f32,
         ch: f32,
         images: &[zenterm_vt::VisibleImage],
+        verts: &mut Vec<GlyphInstance>,
     ) {
         if images.is_empty() {
             return;
@@ -604,7 +777,6 @@ impl TerminalRenderer {
                 }
             }
         }
-        let mut verts = Vec::with_capacity(8 * 6);
         for img in images {
             let tex = if let Some(&t) = self.image_textures.get(&img.image_id) {
                 t
@@ -631,72 +803,189 @@ impl TerminalRenderer {
             let y = oy + img.row as f32 * ch;
             let w = (img.cols.max(1) as f32 * cw).min(img.width_px as f32 * 2.0);
             let h = (img.rows.max(1) as f32 * ch).min(img.height_px as f32 * 2.0);
-            push_tex_quad(&mut verts, x, y, w, h, 0.0, 0.0, 1.0, 1.0, [1.0; 4]);
-            self.draw_textured(gl, vw, vh, tex, true, &verts);
+            verts.push(GlyphInstance {
+                pos: [x, y],
+                size: [w, h],
+                uv_px: [0, 0, 1, 1],
+                color: [255, 255, 255, 255],
+            });
+            self.draw_textured(gl, vw, vh, 1.0, 1.0, tex, true, verts);
         }
     }
 
-    unsafe fn sync_atlases(&mut self, gl: &glow::Context, fonts: &mut FontEngine) {
-        sync_atlas(gl, self.mono_tex, &mut fonts.mono_atlas, &mut self.mono_sync, glow::R8, glow::RED, 1);
-        sync_atlas(gl, self.color_tex, &mut fonts.color_atlas, &mut self.color_sync, glow::RGBA8, glow::RGBA, 4);
+    unsafe fn sync_atlases(
+        &mut self,
+        gl: &glow::Context,
+        fonts: &mut FontEngine,
+    ) -> (Option<glow::Texture>, Option<glow::Texture>) {
+        let mono_tex = sync_maybe_shared(
+            gl,
+            &mut fonts.mono_atlas,
+            &mut self.mono_atlas_id,
+            &mut self.local_mono_tex,
+            &mut self.local_mono_sync,
+            glow::R8,
+            glow::RED,
+            1,
+        );
+        let color_tex = if fonts.color_atlas.width > 0 && fonts.color_atlas.height > 0 {
+            sync_maybe_shared(
+                gl,
+                &mut fonts.color_atlas,
+                &mut self.color_atlas_id,
+                &mut self.local_color_tex,
+                &mut self.local_color_sync,
+                glow::RGBA8,
+                glow::RGBA,
+                4,
+            )
+        } else {
+            None
+        };
+        (mono_tex, color_tex)
     }
 
-    unsafe fn draw_quads(&self, gl: &glow::Context, vw: f32, vh: f32, verts: &[f32]) {
-        if verts.is_empty() {
+    unsafe fn draw_quads(&self, gl: &glow::Context, vw: f32, vh: f32, instances: &[QuadInstance]) {
+        if instances.is_empty() {
             return;
         }
         gl.use_program(Some(self.quad_program));
         gl.uniform_2_f32(self.u_quad_viewport.as_ref(), vw, vh);
-        gl.bind_vertex_array(Some(self.vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-        let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4);
+        gl.bind_vertex_array(Some(self.quad_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.quad_vbo));
+        let bytes = std::slice::from_raw_parts(
+            instances.as_ptr() as *const u8,
+            std::mem::size_of_val(instances),
+        );
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-
-        let stride = 6 * 4;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 2 * 4);
-        gl.disable_vertex_attrib_array(2);
-
-        gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+        gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, instances.len() as i32);
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_textured(
         &self,
         gl: &glow::Context,
         vw: f32,
         vh: f32,
+        tex_w: f32,
+        tex_h: f32,
         tex: glow::Texture,
         is_color: bool,
-        verts: &[f32],
+        instances: &[GlyphInstance],
     ) {
-        if verts.is_empty() {
+        if instances.is_empty() {
             return;
         }
         gl.use_program(Some(self.glyph_program));
         gl.uniform_2_f32(self.u_glyph_viewport.as_ref(), vw, vh);
+        gl.uniform_2_f32(self.u_glyph_tex_size.as_ref(), tex_w, tex_h);
         gl.uniform_1_i32(self.u_glyph_is_color.as_ref(), i32::from(is_color));
         gl.uniform_1_i32(self.u_glyph_tex.as_ref(), 0);
 
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
 
-        gl.bind_vertex_array(Some(self.vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-        let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4);
+        gl.bind_vertex_array(Some(self.glyph_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.glyph_vbo));
+        let bytes = std::slice::from_raw_parts(
+            instances.as_ptr() as *const u8,
+            std::mem::size_of_val(instances),
+        );
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-
-        let stride = 8 * 4;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 2 * 4);
-        gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 4 * 4);
-
-        gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 8) as i32);
+        gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, instances.len() as i32);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn sync_maybe_shared(
+    gl: &glow::Context,
+    atlas: &mut ShelfAtlas,
+    bound_id: &mut Option<u64>,
+    local_tex: &mut Option<glow::Texture>,
+    local_sync: &mut AtlasSync,
+    internal: u32,
+    format: u32,
+    channels: usize,
+) -> Option<glow::Texture> {
+    if atlas.width == 0 || atlas.height == 0 {
+        return None;
+    }
+    let id = atlas.id;
+    let shared_res = SHARED_ATLAS_TEX.try_with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(entry) = map.get_mut(&id) {
+            if !gl.is_texture(entry.tex) {
+                return None;
+            }
+            if *bound_id != Some(id) {
+                entry.refs += 1;
+                if let Some(old_id) = bound_id.replace(id) {
+                    if let Some(old) = map.get_mut(&old_id) {
+                        old.refs = old.refs.saturating_sub(1);
+                        if old.refs == 0 {
+                            let old_tex = old.tex;
+                            map.remove(&old_id);
+                            if gl.is_texture(old_tex) {
+                                gl.delete_texture(old_tex);
+                            }
+                        }
+                    }
+                }
+            }
+            let entry = map.get_mut(&id).unwrap();
+            sync_atlas(gl, entry.tex, atlas, &mut entry.sync, internal, format, channels);
+            return Some(entry.tex);
+        }
+
+        let tex = create_texture(gl).ok()?;
+        let mut sync = AtlasSync::default();
+        sync_atlas(gl, tex, atlas, &mut sync, internal, format, channels);
+        if let Some(old_id) = bound_id.replace(id) {
+            if let Some(old) = map.get_mut(&old_id) {
+                old.refs = old.refs.saturating_sub(1);
+                if old.refs == 0 {
+                    let old_tex = old.tex;
+                    map.remove(&old_id);
+                    if gl.is_texture(old_tex) {
+                        gl.delete_texture(old_tex);
+                    }
+                }
+            }
+        }
+        map.insert(id, SharedTexEntry { tex, sync, refs: 1 });
+        Some(tex)
+    });
+
+    if let Ok(Some(tex)) = shared_res {
+        return Some(tex);
+    }
+
+    // Fallback for unshared GL contexts where shared textures aren't visible.
+    if local_tex.is_none() {
+        *local_tex = create_texture(gl).ok();
+    }
+    let tex = (*local_tex)?;
+    sync_atlas(gl, tex, atlas, local_sync, internal, format, channels);
+    Some(tex)
+}
+
+unsafe fn release_shared_atlas_tex(gl: &glow::Context, id: u64) {
+    let _ = SHARED_ATLAS_TEX.try_with(|cell| {
+        let mut map = cell.borrow_mut();
+        let remove = if let Some(entry) = map.get_mut(&id) {
+            entry.refs = entry.refs.saturating_sub(1);
+            entry.refs == 0
+        } else {
+            false
+        };
+        if remove {
+            if let Some(entry) = map.remove(&id) {
+                if gl.is_texture(entry.tex) {
+                    gl.delete_texture(entry.tex);
+                }
+            }
+        }
+    });
 }
 
 /// Brings `tex` up to date with `atlas`: a full upload after a clear/grow,
@@ -711,6 +1000,9 @@ unsafe fn sync_atlas(
     channels: usize,
 ) {
     let (w, h) = (atlas.width, atlas.height);
+    if w == 0 || h == 0 {
+        return;
+    }
     let align = if channels == 1 { 1 } else { 4 };
     if sync.epoch != atlas.epoch || sync.size != (w, h) {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -748,6 +1040,25 @@ unsafe fn sync_atlas(
     atlas.dirty = false;
 }
 
+#[inline]
+fn rgba_u8(c: [f32; 4]) -> [u8; 4] {
+    [
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+#[inline]
+fn push_quad_inst(verts: &mut Vec<QuadInstance>, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+    verts.push(QuadInstance {
+        pos: [x, y],
+        size: [w, h],
+        color,
+    });
+}
+
 fn effective_fg(
     cell: &zenterm_vt::CellSnapshot,
     theme: &ThemePalette,
@@ -755,7 +1066,7 @@ fn effective_fg(
     inactive_dim: f32,
 ) -> [u8; 3] {
     let mut fg = cell.fg;
-    if cell.flags.dim {
+    if cell.flags.dim() {
         fg = mix_rgb(fg, cell.bg, 0.35);
     }
     if !is_focused && inactive_dim > 0.0 {
@@ -773,56 +1084,6 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
         (a[1] as f32 * inv + b[1] as f32 * t).round() as u8,
         (a[2] as f32 * inv + b[2] as f32 * t).round() as u8,
     ]
-}
-
-fn push_quad(verts: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
-    let x1 = x + w;
-    let y1 = y + h;
-    let pts = [
-        [x, y],
-        [x1, y],
-        [x1, y1],
-        [x, y],
-        [x1, y1],
-        [x, y1],
-    ];
-    for p in pts {
-        verts.push(p[0]);
-        verts.push(p[1]);
-        verts.extend_from_slice(&c);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_tex_quad(
-    verts: &mut Vec<f32>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    c: [f32; 4],
-) {
-    let x1 = x + w;
-    let y1 = y + h;
-    let pts = [
-        (x, y, u0, v0),
-        (x1, y, u1, v0),
-        (x1, y1, u1, v1),
-        (x, y, u0, v0),
-        (x1, y1, u1, v1),
-        (x, y1, u0, v1),
-    ];
-    for (px, py, pu, pv) in pts {
-        verts.push(px);
-        verts.push(py);
-        verts.push(pu);
-        verts.push(pv);
-        verts.extend_from_slice(&c);
-    }
 }
 
 unsafe fn create_texture(gl: &glow::Context) -> Result<glow::Texture, String> {

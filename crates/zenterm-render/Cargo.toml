@@ -12,7 +12,5 @@ fontdb.workspace = true
 rustybuzz.workspace = true
 swash.workspace = true
 memmap2.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
 libloading.workspace = true
+tracing.workspace = true

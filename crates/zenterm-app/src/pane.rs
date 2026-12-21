@@ -6,10 +6,11 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
@@ -66,12 +67,12 @@ thread_local! {
 use zenterm_config::{Config, PaneDragModifier, ThemePalette};
 use zenterm_pty::{
     apply_shell_integration, inspect_foreground_pid, process_icon, ContextKind, ProcessContext,
-    PtyHandle, PtyOutput, PtySpawnConfig,
+    PtyHandle, PtyReadEvent, PtySpawnConfig,
 };
 use zenterm_render::{FontEngine, PaneRenderState, TerminalRenderer};
 use zenterm_vt::{
-    Modifiers, PasteSafetyReport, ProgressState, QuickSelectMatch, SearchMatch, SearchQuery,
-    TermKey, TerminalSession, VtEvent,
+    Modifiers, PasteSafetyReport, ProgressState, QuickSelectMatch, RenderSnapshot, SearchMatch,
+    SearchQuery, TermKey, TerminalSession, VtEvent,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,8 +121,74 @@ struct PaneHandleWidgets {
     title_lbl: gtk4::Label,
 }
 
-struct PaneState {
+struct SharedTerminal {
     session: TerminalSession,
+    pending_events: Vec<VtEvent>,
+    got_data: bool,
+    pty_closed: bool,
+}
+
+struct FairTerminal {
+    inner: Mutex<SharedTerminal>,
+    ui_wants_lock: AtomicBool,
+}
+
+struct UiTermGuard<'a> {
+    guard: MutexGuard<'a, SharedTerminal>,
+    ui_wants_lock: &'a AtomicBool,
+}
+
+impl Deref for UiTermGuard<'_> {
+    type Target = SharedTerminal;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for UiTermGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for UiTermGuard<'_> {
+    fn drop(&mut self) {
+        self.ui_wants_lock.store(false, Ordering::Release);
+    }
+}
+
+impl FairTerminal {
+    fn new(session: TerminalSession) -> Self {
+        Self {
+            inner: Mutex::new(SharedTerminal {
+                session,
+                pending_events: Vec::new(),
+                got_data: false,
+                pty_closed: false,
+            }),
+            ui_wants_lock: AtomicBool::new(false),
+        }
+    }
+
+    fn lock_ui(&self) -> UiTermGuard<'_> {
+        self.ui_wants_lock.store(true, Ordering::Release);
+        let guard = self.inner.lock().expect("terminal mutex poisoned");
+        UiTermGuard {
+            guard,
+            ui_wants_lock: &self.ui_wants_lock,
+        }
+    }
+
+    fn lock_poller(&self) -> MutexGuard<'_, SharedTerminal> {
+        while self.ui_wants_lock.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        self.inner.lock().expect("terminal mutex poisoned")
+    }
+}
+
+struct PaneState {
+    terminal: Arc<FairTerminal>,
     pty: PtyHandle,
     /// Shared with every pane that uses the same font settings.
     fonts: Rc<RefCell<FontEngine>>,
@@ -156,6 +223,11 @@ struct PaneState {
     local_user: String,
     search_matches: Vec<SearchMatch>,
     current_search_idx: Option<usize>,
+    search_gen: u64,
+    cached_snapshot: RenderSnapshot,
+    snapshot_valid: bool,
+    snapshot_theme_dark: bool,
+    snapshot_search_gen: u64,
     quick_select: Option<(Vec<QuickSelectMatch>, String)>,
     history: SharedHistory,
     ghost_suggestion: Option<(usize, usize, String)>,
@@ -267,11 +339,29 @@ impl ZenPane {
         ));
         let fonts = FontEngine::shared(config.font.clone(), 1.0, is_dark);
 
+        let terminal = Arc::new(FairTerminal::new(session));
         let pane_id = NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_flag_cb = Arc::clone(&wake_pending);
+        let term_for_pty = Arc::clone(&terminal);
 
-        let pty = PtyHandle::spawn(spawn_cfg, move || {
+        let pty = PtyHandle::spawn_with_handler(spawn_cfg, move |ev| {
+            match ev {
+                PtyReadEvent::Data(bytes) => {
+                    let mut guard = term_for_pty.lock_poller();
+                    let evs = guard.session.feed(bytes);
+                    guard.got_data = true;
+                    for e in evs {
+                        if !matches!(e, VtEvent::Wakeup) {
+                            guard.pending_events.push(e);
+                        }
+                    }
+                }
+                PtyReadEvent::Closed => {
+                    let mut guard = term_for_pty.lock_poller();
+                    guard.pty_closed = true;
+                }
+            }
             if !wake_flag_cb.swap(true, Ordering::AcqRel) {
                 let flag_inner = Arc::clone(&wake_flag_cb);
                 glib::MainContext::default().invoke(move || {
@@ -288,7 +378,7 @@ impl ZenPane {
         };
 
         let state = Rc::new(RefCell::new(PaneState {
-            session,
+            terminal,
             pty,
             fonts,
             renderer: None,
@@ -322,6 +412,11 @@ impl ZenPane {
             local_user,
             search_matches: Vec::new(),
             current_search_idx: None,
+            search_gen: 0,
+            cached_snapshot: RenderSnapshot::default(),
+            snapshot_valid: false,
+            snapshot_theme_dark: is_dark,
+            snapshot_search_gen: 0,
             quick_select: None,
             history,
             ghost_suggestion: None,
@@ -420,7 +515,7 @@ impl ZenPane {
         {
             let mut st = self.state.borrow_mut();
             let _ = st.pty.write_all(bytes);
-            st.session.scroll_to_bottom();
+            st.terminal.lock_ui().session.scroll_to_bottom();
             st.last_input_at = Instant::now();
             st.cursor_blink_visible = true;
         }
@@ -662,7 +757,7 @@ impl ZenPane {
             let mut st = self.state.borrow_mut();
             st.is_focused = focused;
             let active = focused && st.window_focused;
-            st.session.set_focused(active);
+            st.terminal.lock_ui().session.set_focused(active);
             if focused {
                 st.has_unseen_bell = false;
                 st.last_input_at = Instant::now();
@@ -678,7 +773,13 @@ impl ZenPane {
     }
 
     pub fn scroll_to_prompt(&self, direction: i32) -> bool {
-        let moved = self.state.borrow_mut().session.scroll_to_prompt(direction);
+        let moved = self
+            .state
+            .borrow()
+            .terminal
+            .lock_ui()
+            .session
+            .scroll_to_prompt(direction);
         if moved {
             self.wake_scrollbar();
             self.gl_area.queue_render();
@@ -690,29 +791,26 @@ impl ZenPane {
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, String> {
         self.state
             .borrow()
+            .terminal
+            .lock_ui()
             .session
             .search(query)
             .map_err(|e| e.to_string())
     }
 
     pub fn set_search_highlights(&self, matches: Vec<SearchMatch>, current: Option<usize>) {
-        let mut jump_offset = None;
         {
             let mut st = self.state.borrow_mut();
-            if let Some(idx) = current {
-                if let Some(m) = matches.get(idx) {
-                    let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
-                    let snap = st.session.snapshot(&theme, None, None);
-                    // Ensure match sits at least 2 rows below top (clear of search pill!)
-                    let target_row = 3i32;
-                    let desired = (target_row - m.line).clamp(0, snap.history_size as i32) as usize;
-                    jump_offset = Some(desired);
-                }
-            }
+            let jump_offset = current.and_then(|idx| matches.get(idx)).map(|m| {
+                let history_size = st.terminal.lock_ui().session.history_size() as i32;
+                let target_row = 3i32;
+                (target_row - m.line).clamp(0, history_size) as usize
+            });
             st.search_matches = matches;
             st.current_search_idx = current;
+            st.search_gen = st.search_gen.wrapping_add(1);
             if let Some(off) = jump_offset {
-                st.session.scroll_to_offset(off);
+                st.terminal.lock_ui().session.scroll_to_offset(off);
             }
         }
         self.gl_area.queue_render();
@@ -720,11 +818,16 @@ impl ZenPane {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        self.state.borrow().session.selected_text()
+        self.state.borrow().terminal.lock_ui().session.selected_text()
     }
 
     pub fn find_quick_select_matches(&self) -> Vec<QuickSelectMatch> {
-        self.state.borrow().session.find_quick_select_matches()
+        self.state
+            .borrow()
+            .terminal
+            .lock_ui()
+            .session
+            .find_quick_select_matches()
     }
 
     pub fn set_quick_select(&self, state: Option<(Vec<QuickSelectMatch>, String)>) {
@@ -735,9 +838,13 @@ impl ZenPane {
     pub fn write_paste_text(&self, text: &str) {
         let (payload, cb) = {
             let mut st = self.state.borrow_mut();
-            let payload = st.session.format_paste_for_pty(text);
+            let payload = {
+                let mut term = st.terminal.lock_ui();
+                let p = term.session.format_paste_for_pty(text);
+                term.session.scroll_to_bottom();
+                p
+            };
             let _ = st.pty.write_all(&payload);
-            st.session.scroll_to_bottom();
             st.last_input_at = Instant::now();
             st.cursor_blink_visible = true;
             (payload, st.on_user_input.clone())
@@ -750,17 +857,20 @@ impl ZenPane {
 
     pub fn send_text_as_keystrokes(&self, text: &str) {
         let mut st = self.state.borrow_mut();
-        for ch in text.chars() {
-            let key = match ch {
-                '\r' | '\n' => TermKey::Enter,
-                '\t' => TermKey::Tab,
-                c => TermKey::Char(c),
-            };
-            if let Some(bytes) = st.session.encode_key(key, Modifiers::default()) {
-                let _ = st.pty.write_all(&bytes);
+        {
+            let mut term = st.terminal.lock_ui();
+            for ch in text.chars() {
+                let key = match ch {
+                    '\r' | '\n' => TermKey::Enter,
+                    '\t' => TermKey::Tab,
+                    c => TermKey::Char(c),
+                };
+                if let Some(bytes) = term.session.encode_key(key, Modifiers::default()) {
+                    let _ = st.pty.write_all(&bytes);
+                }
             }
+            term.session.scroll_to_bottom();
         }
-        st.session.scroll_to_bottom();
         st.last_input_at = Instant::now();
         st.cursor_blink_visible = true;
         self.gl_area.queue_render();
@@ -768,12 +878,13 @@ impl ZenPane {
 
     pub fn debug_stats(&self) -> (bool, bool, (i32, i32), u64, String) {
         let st = self.state.borrow();
+        let text = st.terminal.lock_ui().session.copy_all_scrollback();
         (
             self.gl_area.has_focus(),
             st.renderer.is_some(),
             st.fb_size,
             st.render_count,
-            st.session.copy_all_scrollback(),
+            text,
         )
     }
 
@@ -843,11 +954,15 @@ impl ZenPane {
             let mut st = self.state.borrow_mut();
             st.config = config.clone();
             st.is_dark = is_dark;
-            st.session
-                .update_configs(config.security.clone(), config.paste.clone());
-            st.session.set_command_duration_threshold(Duration::from_secs(
-                config.terminal.command_duration_threshold_secs,
-            ));
+            st.snapshot_valid = false;
+            {
+                let mut term = st.terminal.lock_ui();
+                term.session
+                    .update_configs(config.security.clone(), config.paste.clone());
+                term.session.set_command_duration_threshold(Duration::from_secs(
+                    config.terminal.command_duration_threshold_secs,
+                ));
+            }
             if !config.terminal.inline_suggestions {
                 st.ghost_suggestion = None;
             }
@@ -863,7 +978,7 @@ impl ZenPane {
             let mut st = self.state.borrow_mut();
             st.window_focused = focused;
             let active = focused && st.is_focused;
-            st.session.set_focused(active);
+            st.terminal.lock_ui().session.set_focused(active);
             if focused {
                 st.has_unseen_bell = false;
                 st.last_input_at = Instant::now();
@@ -886,7 +1001,7 @@ impl ZenPane {
     }
 
     pub fn copy_selection(&self) {
-        let text = self.state.borrow().session.selected_text();
+        let text = self.state.borrow().terminal.lock_ui().session.selected_text();
         if let Some(text) = text {
             if !text.is_empty() {
                 if let Some(display) = gtk4::gdk::Display::default() {
@@ -898,7 +1013,13 @@ impl ZenPane {
     }
 
     pub fn copy_all_scrollback(&self) {
-        let text = self.state.borrow().session.copy_all_scrollback();
+        let text = self
+            .state
+            .borrow()
+            .terminal
+            .lock_ui()
+            .session
+            .copy_all_scrollback();
         if let Some(display) = gtk4::gdk::Display::default() {
             display.clipboard().set_text(&text);
         }
@@ -915,7 +1036,12 @@ impl ZenPane {
             .clipboard()
             .read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
                 let Ok(Some(text)) = res else { return };
-                let report = state_rc.borrow().session.inspect_paste(&text);
+                let report = state_rc
+                    .borrow()
+                    .terminal
+                    .lock_ui()
+                    .session
+                    .inspect_paste(&text);
                 if report.requires_confirmation {
                     let target = pane_clone.context_target_name();
                     let cb = state_rc.borrow().on_paste_guard.clone();
@@ -929,12 +1055,13 @@ impl ZenPane {
     }
 
     pub fn select_all(&self) {
-        self.state.borrow_mut().session.select_all();
+        self.state.borrow().terminal.lock_ui().session.select_all();
         self.gl_area.queue_render();
     }
 
     pub fn clear_scrollback(&self) {
-        self.state.borrow_mut().session.clear_scrollback();
+        self.state.borrow().terminal.lock_ui().session.clear_scrollback();
+        trim_glibc_heap();
         self.gl_area.queue_render();
         self.scrollbar.queue_draw();
     }
@@ -1064,18 +1191,37 @@ impl ZenPane {
                 / metrics.cell_height as i32)
                 .max(2) as u16;
 
-            if new_cols as usize != st.session.cols() || new_rows as usize != st.session.rows() {
-                st.session.resize(new_cols, new_rows);
-                let _ = st.pty.resize(new_cols, new_rows);
-            }
-
             let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
-            let snapshot = st.session.snapshot(
-                &theme,
-                (!st.search_matches.is_empty()).then_some(st.search_matches.as_slice()),
-                st.current_search_idx,
-            );
-            st.session.clear_dirty();
+            let mut snap = std::mem::take(&mut st.cached_snapshot);
+            let mut snapped = false;
+            {
+                let mut term = st.terminal.lock_ui();
+                if new_cols as usize != term.session.cols() || new_rows as usize != term.session.rows() {
+                    term.session.resize(new_cols, new_rows);
+                    let _ = st.pty.resize(new_cols, new_rows);
+                }
+
+                let needs_snap = !st.snapshot_valid
+                    || term.session.is_dirty()
+                    || st.snapshot_theme_dark != st.is_dark
+                    || st.snapshot_search_gen != st.search_gen;
+                if needs_snap {
+                    term.session.snapshot_into(
+                        &mut snap,
+                        &theme,
+                        (!st.search_matches.is_empty()).then_some(st.search_matches.as_slice()),
+                        st.current_search_idx,
+                    );
+                    term.session.clear_dirty();
+                    snapped = true;
+                }
+            }
+            if snapped {
+                st.snapshot_valid = true;
+                st.snapshot_theme_dark = st.is_dark;
+                st.snapshot_search_gen = st.search_gen;
+            }
+            st.cached_snapshot = snap;
 
             let hovered = st.hovered_link.clone();
             let qs_owned = st.quick_select.clone();
@@ -1102,6 +1248,7 @@ impl ZenPane {
                 ref gl,
                 ref mut renderer,
                 ref fonts,
+                ref cached_snapshot,
                 ..
             } = *st;
             let rendered = if let (Some(gl), Some(renderer)) = (gl.as_ref(), renderer.as_mut()) {
@@ -1110,7 +1257,7 @@ impl ZenPane {
                     renderer.render(
                         gl,
                         &mut fonts,
-                        &snapshot,
+                        cached_snapshot,
                         (fb_w, fb_h),
                         scale,
                         &theme,
@@ -1142,15 +1289,32 @@ impl ZenPane {
                 return;
             }
             let theme = ThemePalette::for_mode(st.is_dark, &st.config.appearance);
-            if st.session.history_size() == 0 && !has_ticks {
-                return;
-            }
-            let (top_line, bottom_line) = st.session.topmost_and_bottommost();
+            let (history, rows, display_offset, top_line, bottom_line, prompt_lines) = {
+                let term = st.terminal.lock_ui();
+                let history = term.session.history_size();
+                if history == 0 && !has_ticks {
+                    return;
+                }
+                let (top_line, bottom_line) = term.session.topmost_and_bottommost();
+                let prompt_lines = if st.scrollbar_visible || st.scrollbar_hovered || st.scrollbar_dragging {
+                    term.session.active_prompt_lines()
+                } else {
+                    Vec::new()
+                };
+                (
+                    history,
+                    term.session.rows(),
+                    term.session.display_offset(),
+                    top_line,
+                    bottom_line,
+                    prompt_lines,
+                )
+            };
             let span = (bottom_line - top_line + 1).max(1) as f64;
 
             // Prompt & failed-command tick marks
-            if st.scrollbar_visible || st.scrollbar_hovered || st.scrollbar_dragging {
-                for (pline, exit_code) in st.session.active_prompt_lines() {
+            if !prompt_lines.is_empty() {
+                for (pline, exit_code) in prompt_lines {
                     let y = ((pline - top_line) as f64 / span) * (h as f64 - 8.0) + 4.0;
                     if matches!(exit_code, Some(c) if c != 0) {
                         let [r, g, b] = theme.error.dot.to_f32_array();
@@ -1176,9 +1340,6 @@ impl ZenPane {
                 }
             }
 
-            let history = st.session.history_size();
-            let rows = st.session.rows();
-            let display_offset = st.session.display_offset();
             if history == 0 {
                 return;
             }
@@ -1243,9 +1404,12 @@ impl ZenPane {
             let frac = 1.0 - (y / h);
             let mut st = state_rc.borrow_mut();
             st.scrollbar_dragging = true;
-            let hist = st.session.history_size();
-            let target = (frac * hist as f64).round() as usize;
-            st.session.scroll_to_offset(target);
+            {
+                let mut term = st.terminal.lock_ui();
+                let hist = term.session.history_size();
+                let target = (frac * hist as f64).round() as usize;
+                term.session.scroll_to_offset(target);
+            }
             if let Some(gl) = gl_weak.upgrade() {
                 gl.queue_render();
             }
@@ -1342,7 +1506,7 @@ impl ZenPane {
                 if matches!(keyval, gtk4::gdk::Key::r | gtk4::gdk::Key::R) {
                     let cb = {
                         let st = state_rc.borrow();
-                        if !st.session.is_alt_screen() {
+                        if !st.terminal.lock_ui().session.is_alt_screen() {
                             st.on_history_requested.clone()
                         } else {
                             None
@@ -1392,7 +1556,7 @@ impl ZenPane {
             }
 
             if let Some(term_key) = gdk_to_term_key(keyval) {
-                let encoded = state_rc.borrow_mut().session.encode_key(term_key, mods);
+                let encoded = state_rc.borrow().terminal.lock_ui().session.encode_key(term_key, mods);
                 if let Some(bytes) = encoded {
                     write_user_bytes(&state_rc, &gl_weak, &bytes);
                     return glib::Propagation::Stop;
@@ -1438,7 +1602,7 @@ impl ZenPane {
                 return;
             };
             if ctrl && n_press == 1 {
-                let uri = state_rc.borrow().session.hyperlink_at(col, row);
+                let uri = state_rc.borrow().terminal.lock_ui().session.hyperlink_at(col, row);
                 if let Some(uri) = uri {
                     let _ = gtk4::gio::AppInfo::launch_default_for_uri(
                         &uri,
@@ -1448,11 +1612,14 @@ impl ZenPane {
                 }
             }
 
-            let mut st = state_rc.borrow_mut();
-            match n_press {
-                2 => st.session.select_word(col, row),
-                3 => st.session.select_line(col, row),
-                _ => st.session.start_simple_selection(col, row),
+            {
+                let st = state_rc.borrow();
+                let mut term = st.terminal.lock_ui();
+                match n_press {
+                    2 => term.session.select_word(col, row),
+                    3 => term.session.select_line(col, row),
+                    _ => term.session.start_simple_selection(col, row),
+                }
             }
             if let Some(gl) = gl_weak.upgrade() {
                 gl.queue_render();
@@ -1474,7 +1641,7 @@ impl ZenPane {
                 return;
             };
             if let Some((col, row)) = pane_clone.pixel_to_cell(sx + dx, sy + dy) {
-                state_rc.borrow_mut().session.update_selection(col, row);
+                state_rc.borrow().terminal.lock_ui().session.update_selection(col, row);
                 if let Some(gl) = gl_weak.upgrade() {
                     gl.queue_render();
                 }
@@ -1502,6 +1669,7 @@ impl ZenPane {
             sec1.append(Some("Select All"), Some("win.select-all"));
             sec1.append(Some("Copy All Scrollback"), Some("win.copy-all"));
             menu.append_section(None, &sec1);
+
 
             let sec_split = gtk4::gio::Menu::new();
             sec_split.append(Some("Split Right"), Some("win.split-horizontal"));
@@ -1546,7 +1714,7 @@ impl ZenPane {
             let is_ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
             let link = pane_clone
                 .pixel_to_cell(x, y)
-                .and_then(|(c, r)| state_rc.borrow().session.hyperlink_at(c, r));
+                .and_then(|(c, r)| state_rc.borrow().terminal.lock_ui().session.hyperlink_at(c, r));
             let width = pane_clone.gl_area.width().max(1) as f64;
             let rel_x = x / width;
             let (changed, hover_cb, handle_rev, show_handle) = {
@@ -1619,7 +1787,7 @@ impl ZenPane {
         scroll.connect_scroll(move |_, _dx, dy| {
             let lines = (-dy * 3.0).round() as i32;
             if lines != 0 {
-                pane_clone.state.borrow_mut().session.scroll_display(lines);
+                pane_clone.state.borrow().terminal.lock_ui().session.scroll_display(lines);
                 pane_clone.wake_scrollbar();
                 pane_clone.gl_area.queue_render();
                 pane_clone.scrollbar.queue_draw();
@@ -1635,10 +1803,14 @@ impl ZenPane {
         let metrics = st.fonts.borrow().metrics();
         let fb_w = (self.gl_area.width() as f64 * scale).round() as i32;
         let fb_h = (self.gl_area.height() as f64 * scale).round() as i32;
+        let (cols, rows) = {
+            let term = st.terminal.lock_ui();
+            (term.session.cols(), term.session.rows())
+        };
         let (ox, oy) = TerminalRenderer::grid_origin(
             (fb_w, fb_h),
-            st.session.cols(),
-            st.session.rows(),
+            cols,
+            rows,
             metrics,
             st.config.terminal.padding_x,
             st.config.terminal.padding_y,
@@ -1649,8 +1821,8 @@ impl ZenPane {
         let col = (px / metrics.cell_width as f64).floor().max(0.0) as usize;
         let row = (py / metrics.cell_height as f64).floor().max(0.0) as usize;
         Some((
-            col.min(st.session.cols().saturating_sub(1)),
-            row.min(st.session.rows().saturating_sub(1)),
+            col.min(cols.saturating_sub(1)),
+            row.min(rows.saturating_sub(1)),
         ))
     }
 
@@ -1773,10 +1945,6 @@ fn sync_fonts(st: &mut PaneState, scale: f64) {
     }
 }
 
-/// Max PTY bytes parsed per main-loop dispatch, so a flood of output (e.g.
-/// `cat` of a huge file) cannot starve input handling and redraws.
-const DRAIN_BUDGET_BYTES: usize = 4 * 1024 * 1024;
-
 fn drain_pane_by_id(pane_id: u64) {
     let entry = ACTIVE_PANES.with(|m| {
         let map = m.borrow();
@@ -1794,117 +1962,113 @@ fn drain_pane_by_id(pane_id: u64) {
         return;
     };
 
-    let mut closed = false;
-    let mut got_data = false;
     let mut bell_ring = false;
     let mut meta_dirty = false;
     let mut pty_replies = Vec::new();
     let mut osc52_clip: Option<String> = None;
-    let mut drained_bytes = 0usize;
-    let mut budget_exhausted = false;
+
+    let (events, got_data, closed, last_exec_cmd, inline_prompt) = {
+        let st = state_rc.borrow();
+        let is_pw = st.pty.is_password_prompt();
+        let mut term = st.terminal.lock_ui();
+        let events = std::mem::take(&mut term.pending_events);
+        let got_data = std::mem::replace(&mut term.got_data, false);
+        let closed = term.pty_closed;
+        let has_cmd_exec = events
+            .iter()
+            .any(|e| matches!(e, VtEvent::PromptMark(zenterm_vt::PromptMark::CommandExecuted)));
+        let last_exec_cmd = if has_cmd_exec && !is_pw {
+            term.session.take_last_executed_command()
+        } else {
+            None
+        };
+        let inline_prompt = if got_data && st.config.terminal.inline_suggestions && !is_pw {
+            term.session.current_prompt_input()
+        } else {
+            None
+        };
+        (events, got_data, closed, last_exec_cmd, inline_prompt)
+    };
 
     {
         let mut st = state_rc.borrow_mut();
-        loop {
-            if drained_bytes >= DRAIN_BUDGET_BYTES {
-                budget_exhausted = true;
-                break;
-            }
-            match st.pty.try_recv() {
-                Ok(PtyOutput::Data(bytes)) => {
-                    got_data = true;
-                    drained_bytes += bytes.len();
-                    let events = st.session.feed(&bytes);
-                    for ev in events {
-                        match ev {
-                            VtEvent::TitleChanged(t) => {
-                                st.app_title = t;
-                                meta_dirty = true;
-                            }
-                            VtEvent::CwdChanged(p) => {
-                                st.proc_ctx.git_branch = zenterm_pty::git_branch_for_path(&p);
-                                st.cwd = Some(p);
-                                meta_dirty = true;
-                            }
-                            VtEvent::PromptMark(mark) => match mark {
-                                zenterm_vt::PromptMark::CommandExecuted => {
-                                    if !st.pty.is_password_prompt() {
-                                        if let Some(cmd) = st.session.take_last_executed_command() {
-                                            st.pending_history_cmd = Some((cmd, st.cwd.clone()));
-                                        }
-                                    }
-                                    st.ghost_suggestion = None;
-                                    st.command_started_at = Some(Instant::now());
-                                    st.last_command_duration = None;
-                                    meta_dirty = true;
-                                }
-                                zenterm_vt::PromptMark::CommandFinished { exit_code } => {
-                                    if let Some((cmd, cmd_cwd)) = st.pending_history_cmd.take() {
-                                        st.history.borrow_mut().record(
-                                            &cmd,
-                                            cmd_cwd.as_deref(),
-                                            exit_code,
-                                        );
-                                    }
-                                    st.last_command_duration =
-                                        st.command_started_at.map(|t| t.elapsed());
-                                    st.command_started_at = None;
-                                    st.last_exit_code = exit_code;
-                                    meta_dirty = true;
-                                }
-                                _ => {}
-                            },
-                            VtEvent::Progress(p) => {
-                                st.progress = match p {
-                                    ProgressState::Hidden => None,
-                                    other => Some(other),
-                                };
-                                meta_dirty = true;
-                            }
-                            VtEvent::Bell => {
-                                bell_ring = true;
-                                if !st.is_focused || !st.window_focused {
-                                    st.has_unseen_bell = true;
-                                    meta_dirty = true;
-                                }
-                            }
-                            VtEvent::ClipboardWrite(text) => {
-                                osc52_clip = Some(text);
-                            }
-                            VtEvent::PtyWrite(reply) => {
-                                pty_replies.push(reply);
-                            }
-                            _ => {}
+        let mut used_exec_cmd = last_exec_cmd;
+        for ev in events {
+            match ev {
+                VtEvent::TitleChanged(t) => {
+                    st.app_title = t;
+                    meta_dirty = true;
+                }
+                VtEvent::CwdChanged(p) => {
+                    st.proc_ctx.git_branch = zenterm_pty::git_branch_for_path(&p);
+                    st.cwd = Some(p);
+                    meta_dirty = true;
+                }
+                VtEvent::PromptMark(mark) => match mark {
+                    zenterm_vt::PromptMark::CommandExecuted => {
+                        if let Some(cmd) = used_exec_cmd.take() {
+                            st.pending_history_cmd = Some((cmd, st.cwd.clone()));
                         }
+                        st.ghost_suggestion = None;
+                        st.command_started_at = Some(Instant::now());
+                        st.last_command_duration = None;
+                        meta_dirty = true;
+                    }
+                    zenterm_vt::PromptMark::CommandFinished { exit_code } => {
+                        if let Some((cmd, cmd_cwd)) = st.pending_history_cmd.take() {
+                            st.history.borrow_mut().record(
+                                &cmd,
+                                cmd_cwd.as_deref(),
+                                exit_code,
+                            );
+                        }
+                        st.last_command_duration =
+                            st.command_started_at.map(|t| t.elapsed());
+                        st.command_started_at = None;
+                        st.last_exit_code = exit_code;
+                        meta_dirty = true;
+                    }
+                    _ => {}
+                },
+                VtEvent::Progress(p) => {
+                    st.progress = match p {
+                        ProgressState::Hidden => None,
+                        other => Some(other),
+                    };
+                    meta_dirty = true;
+                }
+                VtEvent::Bell => {
+                    bell_ring = true;
+                    if !st.is_focused || !st.window_focused {
+                        st.has_unseen_bell = true;
+                        meta_dirty = true;
                     }
                 }
-                Ok(PtyOutput::Closed) => {
-                    closed = true;
-                    break;
+                VtEvent::ClipboardWrite(text) => {
+                    osc52_clip = Some(text);
                 }
-                Err(_) => break,
+                VtEvent::PtyWrite(reply) => {
+                    pty_replies.push(reply);
+                }
+                _ => {}
             }
         }
         for reply in pty_replies {
             let _ = st.pty.write_all(reply.as_bytes());
         }
         if got_data {
-            if st.config.terminal.inline_suggestions && !st.pty.is_password_prompt() {
-                st.ghost_suggestion = st.session.current_prompt_input().and_then(|(row, col, typed)| {
-                    let cwd_owned = st
-                        .cwd
-                        .as_deref()
-                        .and_then(|p| p.to_str())
-                        .map(str::to_owned);
-                    let suffix = st
-                        .history
-                        .borrow_mut()
-                        .suggest_inline(&typed, cwd_owned.as_deref())?;
-                    Some((row, col, suffix))
-                });
-            } else {
-                st.ghost_suggestion = None;
-            }
+            st.ghost_suggestion = inline_prompt.and_then(|(row, col, typed)| {
+                let cwd_owned = st
+                    .cwd
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .map(str::to_owned);
+                let suffix = st
+                    .history
+                    .borrow_mut()
+                    .suggest_inline(&typed, cwd_owned.as_deref())?;
+                Some((row, col, suffix))
+            });
         }
     }
 
@@ -1961,24 +2125,30 @@ fn drain_pane_by_id(pane_id: u64) {
         }
     }
 
-    if budget_exhausted {
-        // More output is waiting; continue after GTK has handled input/redraw.
-        glib::idle_add_local_full(glib::Priority::DEFAULT_IDLE, move || {
-            drain_pane_by_id(pane_id);
-            glib::ControlFlow::Break
-        });
-    }
-
     if closed {
         ACTIVE_PANES.with(|m| {
             m.borrow_mut().remove(&pane_id);
         });
+        trim_glibc_heap();
         let cb = state_rc.borrow().on_close_requested.clone();
         if let Some(cb) = cb {
             cb();
         }
     }
 }
+
+#[cfg(target_env = "gnu")]
+fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_glibc_heap() {}
 
 fn build_tab_meta(st: &PaneState) -> TabMeta {
     let cwd_title = st.cwd.as_deref().map(format_cwd_basename);
@@ -2039,7 +2209,7 @@ fn write_user_bytes(
     let cb = {
         let mut st = state_rc.borrow_mut();
         let _ = st.pty.write_all(bytes);
-        st.session.scroll_to_bottom();
+        st.terminal.lock_ui().session.scroll_to_bottom();
         st.last_input_at = Instant::now();
         st.cursor_blink_visible = true;
         st.on_user_input.clone()

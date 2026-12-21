@@ -47,37 +47,73 @@ pub enum CursorShape {
     Hidden,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellFlags {
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub double_underline: bool,
-    pub undercurl: bool,
-    pub dotted_underline: bool,
-    pub dashed_underline: bool,
-    pub strikeout: bool,
-    pub dim: bool,
-    pub inverse: bool,
-    pub hidden: bool,
-    pub wide_char: bool,
-    pub wide_char_spacer: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellFlags(pub u16);
+
+impl CellFlags {
+    pub const BOLD: u16 = 1 << 0;
+    pub const ITALIC: u16 = 1 << 1;
+    pub const UNDERLINE: u16 = 1 << 2;
+    pub const DOUBLE_UNDERLINE: u16 = 1 << 3;
+    pub const UNDERCURL: u16 = 1 << 4;
+    pub const DOTTED_UNDERLINE: u16 = 1 << 5;
+    pub const DASHED_UNDERLINE: u16 = 1 << 6;
+    pub const STRIKEOUT: u16 = 1 << 7;
+    pub const DIM: u16 = 1 << 8;
+    pub const INVERSE: u16 = 1 << 9;
+    pub const HIDDEN: u16 = 1 << 10;
+    pub const WIDE_CHAR: u16 = 1 << 11;
+    pub const WIDE_CHAR_SPACER: u16 = 1 << 12;
+
+    const ANY_UNDERLINE: u16 = Self::UNDERLINE
+        | Self::DOUBLE_UNDERLINE
+        | Self::UNDERCURL
+        | Self::DOTTED_UNDERLINE
+        | Self::DASHED_UNDERLINE;
+
+    #[inline] pub fn bold(self) -> bool { self.0 & Self::BOLD != 0 }
+    #[inline] pub fn italic(self) -> bool { self.0 & Self::ITALIC != 0 }
+    #[inline] pub fn underline(self) -> bool { self.0 & Self::UNDERLINE != 0 }
+    #[inline] pub fn double_underline(self) -> bool { self.0 & Self::DOUBLE_UNDERLINE != 0 }
+    #[inline] pub fn undercurl(self) -> bool { self.0 & Self::UNDERCURL != 0 }
+    #[inline] pub fn dotted_underline(self) -> bool { self.0 & Self::DOTTED_UNDERLINE != 0 }
+    #[inline] pub fn dashed_underline(self) -> bool { self.0 & Self::DASHED_UNDERLINE != 0 }
+    #[inline] pub fn any_underline(self) -> bool { self.0 & Self::ANY_UNDERLINE != 0 }
+    #[inline] pub fn strikeout(self) -> bool { self.0 & Self::STRIKEOUT != 0 }
+    #[inline] pub fn dim(self) -> bool { self.0 & Self::DIM != 0 }
+    #[inline] pub fn inverse(self) -> bool { self.0 & Self::INVERSE != 0 }
+    #[inline] pub fn hidden(self) -> bool { self.0 & Self::HIDDEN != 0 }
+    #[inline] pub fn wide_char(self) -> bool { self.0 & Self::WIDE_CHAR != 0 }
+    #[inline] pub fn wide_char_spacer(self) -> bool { self.0 & Self::WIDE_CHAR_SPACER != 0 }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub const CELL_META_DEFAULT_BG: u8 = 1 << 0;
+pub const CELL_META_SELECTED: u8 = 1 << 1;
+pub const CELL_META_SEARCH_MATCH: u8 = 1 << 2;
+pub const CELL_META_SEARCH_CURRENT: u8 = 1 << 3;
+pub const CELL_META_HAS_ZEROWIDTH: u8 = 1 << 4;
+pub const CELL_META_HAS_HYPERLINK: u8 = 1 << 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellSnapshot {
-    pub col: usize,
-    pub row: usize,
     pub c: char,
-    pub zerowidth: Vec<char>,
+    pub col: u16,
+    pub row: u16,
+    pub flags: CellFlags,
     pub fg: [u8; 3],
     pub bg: [u8; 3],
-    pub default_bg: bool,
-    pub flags: CellFlags,
-    pub selected: bool,
-    pub search_match: bool,
-    pub search_current: bool,
-    pub hyperlink_uri: Option<String>,
+    pub meta: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CellSnapshot>() <= 20);
+
+impl CellSnapshot {
+    #[inline] pub fn default_bg(&self) -> bool { self.meta & CELL_META_DEFAULT_BG != 0 }
+    #[inline] pub fn selected(&self) -> bool { self.meta & CELL_META_SELECTED != 0 }
+    #[inline] pub fn search_match(&self) -> bool { self.meta & CELL_META_SEARCH_MATCH != 0 }
+    #[inline] pub fn search_current(&self) -> bool { self.meta & CELL_META_SEARCH_CURRENT != 0 }
+    #[inline] pub fn has_zerowidth(&self) -> bool { self.meta & CELL_META_HAS_ZEROWIDTH != 0 }
+    #[inline] pub fn has_hyperlink(&self) -> bool { self.meta & CELL_META_HAS_HYPERLINK != 0 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +124,17 @@ pub struct CursorSnapshot {
     pub visible: bool,
 }
 
+impl Default for CursorSnapshot {
+    fn default() -> Self {
+        Self {
+            col: 0,
+            row: 0,
+            shape: CursorShape::Block,
+            visible: false,
+        }
+    }
+}
+
 /// A note drawn right-aligned on a viewport row (e.g. "took 12.4s").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowAnnotation {
@@ -96,11 +143,17 @@ pub struct RowAnnotation {
     pub failed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderSnapshot {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<CellSnapshot>,
+    pub zerowidth_data: Vec<char>,
+    /// Sorted by `cell_idx`: `(cell_idx, start_in_data, len)`.
+    pub zerowidth_spans: Vec<(u32, u32, u16)>,
+    pub hyperlinks: Vec<String>,
+    /// Sorted by `cell_idx`: `(cell_idx, hyperlink_idx)`.
+    pub hyperlink_cells: Vec<(u32, u16)>,
     pub cursor: CursorSnapshot,
     pub display_offset: usize,
     pub history_size: usize,
@@ -108,6 +161,32 @@ pub struct RenderSnapshot {
     pub edge_bg: Option<[u8; 3]>,
     pub images: Vec<crate::images::VisibleImage>,
     pub annotations: Vec<RowAnnotation>,
+}
+
+impl RenderSnapshot {
+    #[inline]
+    pub fn zerowidth_for(&self, cell_idx: usize) -> &[char] {
+        let key = cell_idx as u32;
+        if let Ok(pos) = self.zerowidth_spans.binary_search_by_key(&key, |&(idx, _, _)| idx) {
+            let (_, start, len) = self.zerowidth_spans[pos];
+            let s = start as usize;
+            let e = s + len as usize;
+            if e <= self.zerowidth_data.len() {
+                return &self.zerowidth_data[s..e];
+            }
+        }
+        &[]
+    }
+
+    #[inline]
+    pub fn hyperlink_for(&self, cell_idx: usize) -> Option<&str> {
+        let key = cell_idx as u32;
+        if let Ok(pos) = self.hyperlink_cells.binary_search_by_key(&key, |&(idx, _)| idx) {
+            let (_, h_idx) = self.hyperlink_cells[pos];
+            return self.hyperlinks.get(h_idx as usize).map(String::as_str);
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,8 +285,13 @@ pub struct HyperlinkTable {
     entries: HashMap<String, HyperlinkEntry>,
 }
 
+const MAX_HYPERLINK_ENTRIES: usize = 2048;
+
 impl HyperlinkTable {
     pub fn record(&mut self, id: Option<String>, uri: String) {
+        if self.entries.len() >= MAX_HYPERLINK_ENTRIES {
+            self.entries.clear();
+        }
         let key = id.clone().unwrap_or_else(|| uri.clone());
         self.entries.insert(key, HyperlinkEntry { id, uri });
     }

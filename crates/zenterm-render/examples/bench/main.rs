@@ -14,7 +14,7 @@ use zenterm_config::{
     AppearanceConfig, CursorStyleConfig, FontConfig, PasteConfig, SecurityConfig, ThemePalette,
 };
 use zenterm_render::{FontEngine, PaneRenderState, TerminalRenderer};
-use zenterm_vt::{SearchQuery, TerminalSession};
+use zenterm_vt::{RenderSnapshot, SearchQuery, TerminalSession};
 
 const VIEW_W: i32 = 1600;
 const VIEW_H: i32 = 1000;
@@ -176,15 +176,20 @@ struct Pane {
     session: TerminalSession,
     fonts: Rc<RefCell<FontEngine>>,
     renderer: TerminalRenderer,
+    snapshot: RenderSnapshot,
+    snap_valid: bool,
 }
 
 impl Pane {
     unsafe fn frame(&mut self, gl: &glow::Context, theme: &ThemePalette, search: Option<&[zenterm_vt::SearchMatch]>) {
-        let snap = self.session.snapshot(theme, search, Some(0));
-        self.session.clear_dirty();
+        if !self.snap_valid || self.session.is_dirty() || search.is_some() {
+            self.session.snapshot_into(&mut self.snapshot, theme, search, Some(0));
+            self.session.clear_dirty();
+            self.snap_valid = true;
+        }
         let mut fonts = self.fonts.borrow_mut();
         self.renderer
-            .render(gl, &mut fonts, &snap, (VIEW_W, VIEW_H), SCALE, theme, render_state());
+            .render(gl, &mut fonts, &self.snapshot, (VIEW_W, VIEW_H), SCALE, theme, render_state());
     }
 }
 
@@ -233,7 +238,13 @@ fn main() {
             for _ in 0..rows {
                 s.feed(code_line(&mut rng, cols as usize).as_bytes());
             }
-            Pane { session: s, fonts: Rc::clone(f), renderer: unsafe { TerminalRenderer::new(gl).unwrap() } }
+            Pane {
+                session: s,
+                fonts: Rc::clone(f),
+                renderer: unsafe { TerminalRenderer::new(gl).unwrap() },
+                snapshot: RenderSnapshot::default(),
+                snap_valid: false,
+            }
         })
         .collect();
     for p in &mut panes {
@@ -297,15 +308,23 @@ fn main() {
     println!("   {} matches", matches.len());
 
     // 6. Frame with active search highlights.
-    let mut search_pane = Pane { session: big, fonts: acquire_fonts(font_cfg.clone(), SCALE, true), renderer: unsafe { TerminalRenderer::new(gl).unwrap() } };
+    let mut search_pane = Pane {
+        session: big,
+        fonts: acquire_fonts(font_cfg.clone(), SCALE, true),
+        renderer: unsafe { TerminalRenderer::new(gl).unwrap() },
+        snapshot: RenderSnapshot::default(),
+        snap_valid: false,
+    };
     let v = time_frames(gl, 100, |_| unsafe { search_pane.frame(gl, &theme, Some(&matches)) });
     report("frame: with search highlights", v, "ms/frame");
     dump_frame(gl, "search");
 
-    // 7. Snapshot alone.
+    // 7. Snapshot alone (reusing RenderSnapshot buffer).
+    let mut reusable_snap = RenderSnapshot::default();
     let t = Instant::now();
     for _ in 0..300 {
-        std::hint::black_box(pane.session.snapshot(&theme, None, None));
+        pane.session.snapshot_into(&mut reusable_snap, &theme, None, None);
+        std::hint::black_box(&reusable_snap);
     }
     report("snapshot() alone", ms(t.elapsed()) / 300.0, "ms");
 

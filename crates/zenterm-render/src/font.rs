@@ -4,16 +4,18 @@ use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use rustybuzz::{ttf_parser::Tag, Feature, UnicodeBuffer};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::FontRef;
 use zenterm_config::FontConfig;
-use zenterm_vt::CellSnapshot;
+use zenterm_vt::{CellSnapshot, RenderSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellMetrics {
@@ -49,8 +51,6 @@ impl LoadedFont {
 }
 
 thread_local! {
-    /// System font database, scanned once per process (not once per pane).
-    static FONT_DB: std::cell::OnceCell<Rc<Database>> = const { std::cell::OnceCell::new() };
     /// Font file bytes, keyed by path, shared by every engine.
     static FONT_BYTES: RefCell<HashMap<PathBuf, &'static [u8]>> = RefCell::new(HashMap::new());
     /// Live engines, so panes with identical font settings share glyph atlases.
@@ -58,14 +58,163 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-fn shared_db() -> Rc<Database> {
-    FONT_DB.with(|cell| {
-        Rc::clone(cell.get_or_init(|| {
-            let mut db = Database::new();
-            db.load_system_fonts();
-            Rc::new(db)
-        }))
+struct FontconfigApi {
+    _lib: libloading::Library,
+    fc_config_get_current: unsafe extern "C" fn() -> *mut c_void,
+    fc_pattern_create: unsafe extern "C" fn() -> *mut c_void,
+    fc_pattern_destroy: unsafe extern "C" fn(*mut c_void),
+    fc_pattern_add_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    fc_pattern_add_integer: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
+    fc_pattern_get_string: unsafe extern "C" fn(*const c_void, *const c_char, c_int, *mut *const c_char) -> c_int,
+    fc_pattern_get_integer: unsafe extern "C" fn(*const c_void, *const c_char, c_int, *mut c_int) -> c_int,
+    fc_config_substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
+    fc_default_substitute: unsafe extern "C" fn(*mut c_void),
+    fc_font_match: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_int) -> *mut c_void,
+}
+
+unsafe impl Send for FontconfigApi {}
+unsafe impl Sync for FontconfigApi {}
+
+static FONTCONFIG: OnceLock<Option<FontconfigApi>> = OnceLock::new();
+
+fn fontconfig() -> Option<&'static FontconfigApi> {
+    FONTCONFIG
+        .get_or_init(|| unsafe {
+            let lib = libloading::Library::new("libfontconfig.so.1").ok()?;
+            let fc_init: unsafe extern "C" fn() -> c_int = *lib.get(b"FcInit\0").ok()?;
+            let fc_config_get_current = *lib.get(b"FcConfigGetCurrent\0").ok()?;
+            let fc_pattern_create = *lib.get(b"FcPatternCreate\0").ok()?;
+            let fc_pattern_destroy = *lib.get(b"FcPatternDestroy\0").ok()?;
+            let fc_pattern_add_string = *lib.get(b"FcPatternAddString\0").ok()?;
+            let fc_pattern_add_integer = *lib.get(b"FcPatternAddInteger\0").ok()?;
+            let fc_pattern_get_string = *lib.get(b"FcPatternGetString\0").ok()?;
+            let fc_pattern_get_integer = *lib.get(b"FcPatternGetInteger\0").ok()?;
+            let fc_config_substitute = *lib.get(b"FcConfigSubstitute\0").ok()?;
+            let fc_default_substitute = *lib.get(b"FcDefaultSubstitute\0").ok()?;
+            let fc_font_match = *lib.get(b"FcFontMatch\0").ok()?;
+            fc_init();
+            Some(FontconfigApi {
+                _lib: lib,
+                fc_config_get_current,
+                fc_pattern_create,
+                fc_pattern_destroy,
+                fc_pattern_add_string,
+                fc_pattern_add_integer,
+                fc_pattern_get_string,
+                fc_pattern_get_integer,
+                fc_config_substitute,
+                fc_default_substitute,
+                fc_font_match,
+            })
+        })
+        .as_ref()
+}
+
+fn css_weight_to_fc(weight: u16) -> c_int {
+    match weight {
+        ..=150 => 0,
+        151..=250 => 40,
+        251..=350 => 50,
+        351..=450 => 80,
+        451..=550 => 100,
+        551..=650 => 180,
+        651..=750 => 200,
+        751..=850 => 205,
+        _ => 210,
+    }
+}
+
+fn ensure_fallback_db(slot: &mut Option<Database>) -> &Database {
+    slot.get_or_insert_with(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        db
     })
+}
+
+fn query_fontconfig(
+    family: &str,
+    weight: u16,
+    italic: bool,
+    require_family_match: bool,
+) -> Option<(PathBuf, u32)> {
+    let fc = fontconfig()?;
+    let c_family = CString::new(family).ok()?;
+    let key_family = c"family";
+    let key_weight = c"weight";
+    let key_slant = c"slant";
+    let key_file = c"file";
+    let key_index = c"index";
+
+    unsafe {
+        let cfg = (fc.fc_config_get_current)();
+        if cfg.is_null() {
+            return None;
+        }
+        let pat = (fc.fc_pattern_create)();
+        if pat.is_null() {
+            return None;
+        }
+        (fc.fc_pattern_add_string)(pat, key_family.as_ptr(), c_family.as_ptr());
+        (fc.fc_pattern_add_integer)(pat, key_weight.as_ptr(), css_weight_to_fc(weight));
+        (fc.fc_pattern_add_integer)(pat, key_slant.as_ptr(), if italic { 100 } else { 0 });
+        (fc.fc_config_substitute)(cfg, pat, 0); // FcMatchPattern = 0
+        (fc.fc_default_substitute)(pat);
+
+        let mut res: c_int = 1;
+        let matched = (fc.fc_font_match)(cfg, pat, &mut res);
+        (fc.fc_pattern_destroy)(pat);
+        if matched.is_null() || res != 0 {
+            if !matched.is_null() {
+                (fc.fc_pattern_destroy)(matched);
+            }
+            return None;
+        }
+
+        let mut family_ok = !require_family_match;
+        if require_family_match {
+            let wanted = family.trim().to_ascii_lowercase();
+            let mut idx = 0;
+            loop {
+                let mut fam_ptr: *const c_char = std::ptr::null();
+                if (fc.fc_pattern_get_string)(matched, key_family.as_ptr(), idx, &mut fam_ptr) != 0
+                    || fam_ptr.is_null()
+                {
+                    break;
+                }
+                if let Ok(found) = CStr::from_ptr(fam_ptr).to_str() {
+                    let found_lc = found.trim().to_ascii_lowercase();
+                    if found_lc == wanted || found_lc.starts_with(&wanted) {
+                        family_ok = true;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let out = if family_ok {
+            let mut file_ptr: *const c_char = std::ptr::null();
+            let file_ok = (fc.fc_pattern_get_string)(matched, key_file.as_ptr(), 0, &mut file_ptr)
+                == 0
+                && !file_ptr.is_null();
+            let mut index: c_int = 0;
+            let _ = (fc.fc_pattern_get_integer)(matched, key_index.as_ptr(), 0, &mut index);
+            if file_ok {
+                CStr::from_ptr(file_ptr)
+                    .to_str()
+                    .ok()
+                    .map(|p| (PathBuf::from(p), index.max(0) as u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (fc.fc_pattern_destroy)(matched);
+        out
+    }
 }
 
 fn map_font_file(path: &Path) -> Option<&'static [u8]> {
@@ -120,7 +269,7 @@ struct CachedGlyph {
     entry: AtlasEntry,
 }
 
-const ROW_CACHE_LIMIT: usize = 4096;
+const ROW_CACHE_GEN_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
@@ -149,7 +298,6 @@ pub struct DrawGlyph {
 }
 
 pub struct FontEngine {
-    db: Rc<Database>,
     regular_idx: usize,
     bold_idx: usize,
     italic_idx: usize,
@@ -163,9 +311,17 @@ pub struct FontEngine {
     proc_cache: HashMap<ProceduralKey, AtlasEntry, FxBuild>,
     /// Which font renders a char, keyed by (char, primary font index).
     font_for_char: HashMap<(char, usize), usize, FxBuild>,
-    /// Shaped rows keyed by their exact content (chars + shaping-relevant flags).
-    row_cache: HashMap<Box<[u32]>, Rc<[CachedGlyph]>, FxBuild>,
+    /// 2-generation row cache keyed by exact cell content.
+    row_cache_curr: HashMap<Box<[u32]>, Rc<[CachedGlyph]>, FxBuild>,
+    row_cache_prev: HashMap<Box<[u32]>, Rc<[CachedGlyph]>, FxBuild>,
     row_key_buf: Vec<u32>,
+    run_text_buf: String,
+    byte_to_cell_buf: Vec<usize>,
+    rb_buf: Option<UnicodeBuffer>,
+    shaped_buf: Vec<ShapedGlyph>,
+    color_scale_buf: Vec<u8>,
+    ascii_glyph_ids: [[u16; 128]; 4],
+    ascii_atlas: [[Option<AtlasEntry>; 128]; 4],
     features: Vec<Feature>,
     config: FontConfig,
     scale_factor: f64,
@@ -176,7 +332,6 @@ pub struct FontEngine {
 impl FontEngine {
     pub fn new(config: FontConfig, scale_factor: f64, is_dark: bool) -> Self {
         let mut engine = Self {
-            db: shared_db(),
             regular_idx: 0,
             bold_idx: 0,
             italic_idx: 0,
@@ -184,13 +339,21 @@ impl FontEngine {
             fallback_indices: Vec::new(),
             fonts: Vec::new(),
             scale_ctx: ScaleContext::new(),
-            mono_atlas: ShelfAtlas::new(1024, 4096, 1),
-            color_atlas: ShelfAtlas::new(512, 2048, 4),
+            mono_atlas: ShelfAtlas::new(256, 4096, 1),
+            color_atlas: ShelfAtlas::new_lazy(256, 2048, 4),
             glyph_cache: HashMap::default(),
             proc_cache: HashMap::default(),
             font_for_char: HashMap::default(),
-            row_cache: HashMap::default(),
+            row_cache_curr: HashMap::default(),
+            row_cache_prev: HashMap::default(),
             row_key_buf: Vec::new(),
+            run_text_buf: String::new(),
+            byte_to_cell_buf: Vec::new(),
+            rb_buf: None,
+            shaped_buf: Vec::new(),
+            color_scale_buf: Vec::new(),
+            ascii_glyph_ids: [[0; 128]; 4],
+            ascii_atlas: [[None; 128]; 4],
             features: Vec::new(),
             config,
             scale_factor: scale_factor.max(0.5),
@@ -271,7 +434,9 @@ impl FontEngine {
             self.glyph_cache.clear();
             self.proc_cache.clear();
             self.font_for_char.clear();
-            self.row_cache.clear();
+            self.row_cache_curr.clear();
+            self.row_cache_prev.clear();
+            self.ascii_atlas = [[None; 128]; 4];
             self.mono_atlas.clear();
             self.color_atlas.clear();
         }
@@ -279,7 +444,8 @@ impl FontEngine {
             || (self.features[0].value != 0) != self.config.ligatures
         {
             self.rebuild_features();
-            self.row_cache.clear();
+            self.row_cache_curr.clear();
+            self.row_cache_prev.clear();
         }
         fonts_changed
     }
@@ -319,41 +485,75 @@ impl FontEngine {
             Weight(self.config.weight_light)
         };
 
+        let mut fallback_db: Option<Database> = None;
         let family = self.config.family.clone();
         self.regular_idx = self
-            .load_query(&family, weight, Style::Normal)
-            .or_else(|| self.load_monospace_fallback())
+            .load_query(&family, weight, Style::Normal, &mut fallback_db)
+            .or_else(|| self.load_monospace_fallback(&mut fallback_db))
             .unwrap_or(0);
         self.bold_idx = self
-            .load_query(&family, Weight::BOLD, Style::Normal)
+            .load_query(&family, Weight::BOLD, Style::Normal, &mut fallback_db)
             .unwrap_or(self.regular_idx);
         self.italic_idx = self
-            .load_query(&family, weight, Style::Italic)
+            .load_query(&family, weight, Style::Italic, &mut fallback_db)
             .unwrap_or(self.regular_idx);
         self.bold_italic_idx = self
-            .load_query(&family, Weight::BOLD, Style::Italic)
+            .load_query(&family, Weight::BOLD, Style::Italic, &mut fallback_db)
             .unwrap_or(self.bold_idx);
 
         for fb in &self.config.fallback.clone() {
-            if let Some(idx) = self.load_query(fb, Weight::NORMAL, Style::Normal) {
+            if let Some(idx) = self.load_query(fb, Weight::NORMAL, Style::Normal, &mut fallback_db) {
                 if !self.fallback_indices.contains(&idx) && idx != self.regular_idx {
                     self.fallback_indices.push(idx);
                 }
             }
         }
+
+        let style_indices = [
+            self.regular_idx,
+            self.bold_idx,
+            self.italic_idx,
+            self.bold_italic_idx,
+        ];
+        for (slot, &font_idx) in style_indices.iter().enumerate() {
+            self.ascii_glyph_ids[slot] = [0; 128];
+            if let Some(font_ref) = self.fonts.get(font_idx).and_then(|f| f.as_swash()) {
+                let cm = font_ref.charmap();
+                for b in 0x21u8..=0x7E {
+                    self.ascii_glyph_ids[slot][b as usize] = cm.map(b as char);
+                }
+            }
+        }
+        self.ascii_atlas = [[None; 128]; 4];
     }
 
-    fn load_monospace_fallback(&mut self) -> Option<usize> {
+    fn load_monospace_fallback(&mut self, fallback_db: &mut Option<Database>) -> Option<usize> {
+        if let Some((path, index)) = query_fontconfig("monospace", Weight::NORMAL.0, false, false) {
+            return self.load_font_file(&path, index);
+        }
+        let db = ensure_fallback_db(fallback_db);
         let q = Query {
             families: &[Family::Monospace],
             weight: Weight::NORMAL,
             stretch: Stretch::Normal,
             style: Style::Normal,
         };
-        self.load_fontdb_id(self.db.query(&q)?)
+        let id = db.query(&q)?;
+        self.load_fontdb_id(db, id)
     }
 
-    fn load_query(&mut self, family: &str, weight: Weight, style: Style) -> Option<usize> {
+    fn load_query(
+        &mut self,
+        family: &str,
+        weight: Weight,
+        style: Style,
+        fallback_db: &mut Option<Database>,
+    ) -> Option<usize> {
+        if fontconfig().is_some() {
+            return query_fontconfig(family, weight.0, style == Style::Italic, true)
+                .and_then(|(path, index)| self.load_font_file(&path, index));
+        }
+        let db = ensure_fallback_db(fallback_db);
         let fam = [Family::Name(family)];
         let q = Query {
             families: &fam,
@@ -361,17 +561,26 @@ impl FontEngine {
             stretch: Stretch::Normal,
             style,
         };
-        let id = self.db.query(&q)?;
-        self.load_fontdb_id(id)
+        let id = db.query(&q)?;
+        self.load_fontdb_id(db, id)
     }
 
-    fn load_fontdb_id(&mut self, id: fontdb::ID) -> Option<usize> {
-        let face = self.db.face(id)?;
+    fn load_font_file(&mut self, path: &Path, face_index: u32) -> Option<usize> {
+        let data = map_font_file(path)?;
+        self.push_font_data(data, face_index)
+    }
+
+    fn load_fontdb_id(&mut self, db: &Database, id: fontdb::ID) -> Option<usize> {
+        let face = db.face(id)?;
         let face_index = face.index;
         let data: &'static [u8] = match &face.source {
             fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => map_font_file(path)?,
             fontdb::Source::Binary(bin) => Box::leak(bin.as_ref().as_ref().to_vec().into_boxed_slice()),
         };
+        self.push_font_data(data, face_index)
+    }
+
+    fn push_font_data(&mut self, data: &'static [u8], face_index: u32) -> Option<usize> {
         // Reuse an already-loaded face (e.g. bold == regular for variable fonts).
         if let Some(existing) = self
             .fonts
@@ -417,52 +626,74 @@ impl FontEngine {
         }
     }
 
-    pub fn shape_and_prepare_row(&mut self, row_cells: &[CellSnapshot]) -> Vec<DrawGlyph> {
-        let mut out = Vec::with_capacity(row_cells.len());
-        self.shape_row_into(row_cells, &mut out);
+    pub fn shape_and_prepare_row(&mut self, snapshot: &RenderSnapshot, row: usize) -> Vec<DrawGlyph> {
+        let Some(base) = snapshot.cells.iter().position(|c| c.row as usize == row) else {
+            return Vec::new();
+        };
+        let len = snapshot.cells[base..]
+            .iter()
+            .take_while(|c| c.row as usize == row)
+            .count();
+        let mut out = Vec::with_capacity(len);
+        self.shape_row_into(snapshot, base, len, &mut out);
         out
     }
 
     /// Shapes one row (cells in column order) and appends its glyphs to `out`.
     /// Rows are cached by content, so unchanged rows cost a hash lookup.
-    pub fn shape_row_into(&mut self, row_cells: &[CellSnapshot], out: &mut Vec<DrawGlyph>) {
+    pub fn shape_row_into(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        base: usize,
+        len: usize,
+        out: &mut Vec<DrawGlyph>,
+    ) {
+        let row_cells = &snapshot.cells[base..base + len];
         let Some(first) = row_cells.first() else {
             return;
         };
-        let row = first.row;
+        let row = first.row as usize;
 
         let mut key = std::mem::take(&mut self.row_key_buf);
         key.clear();
-        for c in row_cells {
-            let bits = u32::from(c.flags.bold)
-                | (u32::from(c.flags.italic) << 1)
-                | (u32::from(c.flags.wide_char) << 2)
-                | (u32::from(c.flags.wide_char_spacer) << 3);
+        for (idx, c) in row_cells.iter().enumerate() {
+            let bits = u32::from(c.flags.bold())
+                | (u32::from(c.flags.italic()) << 1)
+                | (u32::from(c.flags.wide_char()) << 2)
+                | (u32::from(c.flags.wide_char_spacer()) << 3);
             key.push(c.c as u32 | (bits << 21));
-            for &zw in &c.zerowidth {
-                key.push(zw as u32 | (1 << 30));
+            if c.has_zerowidth() {
+                for &zw in snapshot.zerowidth_for(base + idx) {
+                    key.push(zw as u32 | (1 << 30));
+                }
             }
-            // Column positions matter for cached cell indices: mark gaps.
-            key.push(c.col as u32 | (1 << 31));
+            if c.col as usize != idx {
+                key.push(0x8000_0000 | (((idx as u32) & 0x7FFF) << 16) | (c.col as u32 & 0xFFFF));
+            }
         }
 
-        let cached = self.row_cache.get(key.as_slice()).cloned();
-        let glyphs = match cached {
-            Some(g) => {
-                self.row_key_buf = key;
-                g
+        let glyphs = if let Some(g) = self.row_cache_curr.get(key.as_slice()).cloned() {
+            self.row_key_buf = key;
+            g
+        } else if let Some(g) = self.row_cache_prev.get(key.as_slice()).cloned() {
+            if self.row_cache_curr.len() >= ROW_CACHE_GEN_LIMIT {
+                self.row_cache_prev = std::mem::take(&mut self.row_cache_curr);
             }
-            None => {
-                let mut fresh = Vec::new();
-                self.shape_row_uncached(row_cells, &mut fresh);
-                let g: Rc<[CachedGlyph]> = fresh.into();
-                if self.row_cache.len() >= ROW_CACHE_LIMIT {
-                    self.row_cache.clear();
-                }
-                self.row_cache.insert(key.clone().into_boxed_slice(), Rc::clone(&g));
-                self.row_key_buf = key;
-                g
+            self.row_cache_curr
+                .insert(key.clone().into_boxed_slice(), Rc::clone(&g));
+            self.row_key_buf = key;
+            g
+        } else {
+            let mut fresh = Vec::new();
+            self.shape_row_uncached(snapshot, base, len, &mut fresh);
+            let g: Rc<[CachedGlyph]> = fresh.into();
+            if self.row_cache_curr.len() >= ROW_CACHE_GEN_LIMIT {
+                self.row_cache_prev = std::mem::take(&mut self.row_cache_curr);
             }
+            self.row_cache_curr
+                .insert(key.clone().into_boxed_slice(), Rc::clone(&g));
+            self.row_key_buf = key;
+            g
         };
 
         out.reserve(glyphs.len());
@@ -470,7 +701,7 @@ impl FontEngine {
             let cell = &row_cells[g.cell_idx as usize];
             out.push(DrawGlyph {
                 cell_idx: g.cell_idx as usize,
-                col: cell.col,
+                col: cell.col as usize,
                 row,
                 fg: cell.fg,
                 entry: g.entry,
@@ -478,18 +709,25 @@ impl FontEngine {
         }
     }
 
-    fn shape_row_uncached(&mut self, row_cells: &[CellSnapshot], out: &mut Vec<CachedGlyph>) {
+    fn shape_row_uncached(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        base: usize,
+        len: usize,
+        out: &mut Vec<CachedGlyph>,
+    ) {
+        let row_cells = &snapshot.cells[base..base + len];
         let mut i = 0;
-        let mut run_text = String::new();
-        let mut byte_to_cell_idx = Vec::new();
+        let mut run_text = std::mem::take(&mut self.run_text_buf);
+        let mut byte_to_cell_idx = std::mem::take(&mut self.byte_to_cell_buf);
 
         while i < row_cells.len() {
             let cell = &row_cells[i];
-            if cell.flags.wide_char_spacer {
+            if cell.flags.wide_char_spacer() {
                 i += 1;
                 continue;
             }
-            if is_procedural_glyph(cell.c) && cell.zerowidth.is_empty() {
+            if is_procedural_glyph(cell.c) && !cell.has_zerowidth() {
                 if let Some(entry) = self.ensure_procedural(cell.c) {
                     out.push(CachedGlyph { cell_idx: i as u32, entry });
                 }
@@ -497,50 +735,102 @@ impl FontEngine {
                 continue;
             }
 
-            if cell.c == ' ' && cell.zerowidth.is_empty() {
+            if cell.c == ' ' && !cell.has_zerowidth() {
                 i += 1;
                 continue;
             }
 
             // Group a run of contiguous non-procedural, non-space cells sharing bold/italic
-            let bold = cell.flags.bold;
-            let italic = cell.flags.italic;
+            let bold = cell.flags.bold();
+            let italic = cell.flags.italic();
+            let run_start = i;
+            let mut pure_ascii = true;
+            let mut all_alnum_or_underscore = true;
+            let mut cell_count = 0usize;
             run_text.clear();
             byte_to_cell_idx.clear();
 
             while i < row_cells.len() {
                 let c = &row_cells[i];
-                if c.flags.wide_char_spacer {
+                if c.flags.wide_char_spacer() {
                     i += 1;
                     continue;
                 }
-                if c.flags.bold != bold || c.flags.italic != italic {
+                if c.flags.bold() != bold || c.flags.italic() != italic {
                     break;
                 }
-                if (is_procedural_glyph(c.c) && c.zerowidth.is_empty())
-                    || (c.c == ' ' && c.zerowidth.is_empty())
+                if (is_procedural_glyph(c.c) && !c.has_zerowidth())
+                    || (c.c == ' ' && !c.has_zerowidth())
                 {
                     break;
                 }
+                if c.has_zerowidth() || c.flags.wide_char() || !(0x21..=0x7E).contains(&(c.c as u32)) {
+                    pure_ascii = false;
+                } else {
+                    let b = c.c as u8;
+                    if !(b.is_ascii_alphanumeric() || b == b'_') {
+                        all_alnum_or_underscore = false;
+                    }
+                }
                 run_text.push(c.c);
-                for &zw in &c.zerowidth {
-                    run_text.push(zw);
+                if c.has_zerowidth() {
+                    for &zw in snapshot.zerowidth_for(base + i) {
+                        run_text.push(zw);
+                    }
                 }
                 while byte_to_cell_idx.len() < run_text.len() {
                     byte_to_cell_idx.push(i);
                 }
+                cell_count += 1;
                 i += 1;
             }
 
-            let primary_idx = match (bold, italic) {
-                (false, false) => self.regular_idx,
-                (true, false) => self.bold_idx,
-                (false, true) => self.italic_idx,
-                (true, true) => self.bold_italic_idx,
+            let style_slot = (usize::from(italic) << 1) | usize::from(bold);
+            let primary_idx = match style_slot {
+                0 => self.regular_idx,
+                1 => self.bold_idx,
+                2 => self.italic_idx,
+                _ => self.bold_italic_idx,
             };
 
-            self.shape_run_into(&run_text, &byte_to_cell_idx, row_cells, primary_idx, bold, out);
+            let fast_ascii = pure_ascii
+                && !self.fonts.is_empty()
+                && (!self.config.ligatures
+                    || cell_count == 1
+                    || (all_alnum_or_underscore
+                        && run_text != "www"
+                        && !run_text.contains(['x', 'X'])));
+
+            if fast_ascii {
+                let weight = self.active_weight(bold);
+                for (offset, &b) in run_text.as_bytes().iter().enumerate() {
+                    let b_idx = b as usize;
+                    let entry = if let Some(e) = self.ascii_atlas[style_slot][b_idx] {
+                        Some(e)
+                    } else {
+                        let gid = self.ascii_glyph_ids[style_slot][b_idx];
+                        let e = self.ensure_glyph(primary_idx, gid, weight, false);
+                        if let Some(val) = e {
+                            self.ascii_atlas[style_slot][b_idx] = Some(val);
+                        }
+                        e
+                    };
+                    if let Some(entry) = entry {
+                        if entry.width > 0 && entry.height > 0 {
+                            out.push(CachedGlyph {
+                                cell_idx: (run_start + offset) as u32,
+                                entry,
+                            });
+                        }
+                    }
+                }
+            } else {
+                self.shape_run_into(&run_text, &byte_to_cell_idx, row_cells, primary_idx, bold, out);
+            }
         }
+
+        self.run_text_buf = run_text;
+        self.byte_to_cell_buf = byte_to_cell_idx;
     }
 
     fn shape_run_into(
@@ -570,22 +860,24 @@ impl FontEngine {
             }
 
             let segment = &run_text[seg_start..seg_end];
-            let shaped = self.shape_with_font(segment, font_idx);
+            self.shape_with_font(segment, font_idx);
             let weight = self.active_weight(bold);
+            let shaped = std::mem::take(&mut self.shaped_buf);
 
-            for sg in shaped {
+            for &sg in &shaped {
                 let abs_byte = seg_start + sg.cluster;
                 let cell_idx = byte_to_cell_idx
                     .get(abs_byte)
                     .copied()
                     .unwrap_or_else(|| *byte_to_cell_idx.last().unwrap_or(&0));
-                let wide = row_cells[cell_idx].flags.wide_char;
+                let wide = row_cells[cell_idx].flags.wide_char();
                 if let Some(entry) = self.ensure_glyph(font_idx, sg.glyph_id, weight, wide) {
                     if entry.width > 0 && entry.height > 0 {
                         out.push(CachedGlyph { cell_idx: cell_idx as u32, entry });
                     }
                 }
             }
+            self.shaped_buf = shaped;
         }
     }
 
@@ -617,22 +909,23 @@ impl FontEngine {
             .unwrap_or(false)
     }
 
-    fn shape_with_font(&self, text: &str, font_idx: usize) -> Vec<ShapedGlyph> {
+    fn shape_with_font(&mut self, text: &str, font_idx: usize) {
+        self.shaped_buf.clear();
         let Some(face) = self.fonts.get(font_idx).and_then(|f| f.rb_face.as_ref()) else {
-            return Vec::new();
+            return;
         };
-        let mut buf = UnicodeBuffer::new();
+        let mut buf = self.rb_buf.take().unwrap_or_default();
+        buf.clear();
         buf.push_str(text);
 
         let glyph_buf = rustybuzz::shape(face, &self.features, buf);
-        let infos = glyph_buf.glyph_infos();
-        infos
-            .iter()
-            .map(|info| ShapedGlyph {
+        for info in glyph_buf.glyph_infos() {
+            self.shaped_buf.push(ShapedGlyph {
                 glyph_id: info.glyph_id as u16,
                 cluster: info.cluster as usize,
-            })
-            .collect()
+            });
+        }
+        self.rb_buf = Some(glyph_buf.clear());
     }
 
     fn ensure_procedural(&mut self, ch: char) -> Option<AtlasEntry> {
@@ -707,11 +1000,26 @@ impl FontEngine {
 
         let entry = match image.content {
             Content::Color => {
-                // Scale oversized color emoji to fit within the cell cleanly if needed
-                let (sw, sh, scaled_data, sb_x, sb_y) =
-                    fit_color_bitmap(&image.data, w, h, target_w, self.metrics.cell_height, self.metrics.baseline);
-                self.color_atlas
-                    .insert(sw, sh, sb_x, sb_y, true, &scaled_data)?
+                if w == 0 || h == 0 || (w <= target_w && h <= self.metrics.cell_height) {
+                    self.color_atlas
+                        .insert(w, h, 0, h as i32 - 2, true, &image.data)?
+                } else {
+                    let mut scaled_buf = std::mem::take(&mut self.color_scale_buf);
+                    let (sw, sh, sb_x, sb_y) = fit_color_bitmap_into(
+                        &image.data,
+                        w,
+                        h,
+                        target_w,
+                        self.metrics.cell_height,
+                        self.metrics.baseline,
+                        &mut scaled_buf,
+                    );
+                    let res = self
+                        .color_atlas
+                        .insert(sw, sh, sb_x, sb_y, true, &scaled_buf);
+                    self.color_scale_buf = scaled_buf;
+                    res?
+                }
             }
             Content::Mask => {
                 self.mono_atlas.insert(w, h, bx, by, false, &image.data)?
@@ -786,25 +1094,25 @@ struct ShapedGlyph {
     cluster: usize,
 }
 
-fn fit_color_bitmap(
+fn fit_color_bitmap_into(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
     max_w: u32,
     max_h: u32,
     baseline: i32,
-) -> (u32, u32, Vec<u8>, i32, i32) {
-    if src_w == 0 || src_h == 0 || (src_w <= max_w && src_h <= max_h) {
-        return (src_w, src_h, rgba.to_vec(), 0, src_h as i32 - 2);
-    }
+    out: &mut Vec<u8>,
+) -> (u32, u32, i32, i32) {
     let scale = (max_w as f32 / src_w as f32).min(max_h as f32 / src_h as f32);
     let dst_w = (src_w as f32 * scale).round().max(1.0) as u32;
     let dst_h = (src_h as f32 * scale).round().max(1.0) as u32;
-    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let needed = (dst_w * dst_h * 4) as usize;
+    out.clear();
+    out.resize(needed, 0);
     for y in 0..dst_h {
-        let sy = ((y as f32 / dst_h as f32) * src_h as f32).min((src_h - 1) as f32) as u32;
+        let sy = ((y as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as u32;
         for x in 0..dst_w {
-            let sx = ((x as f32 / dst_w as f32) * src_w as f32).min((src_w - 1) as f32) as u32;
+            let sx = ((x as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as u32;
             let si = ((sy * src_w + sx) * 4) as usize;
             let di = ((y * dst_w + x) * 4) as usize;
             if si + 4 <= rgba.len() {
@@ -813,5 +1121,5 @@ fn fit_color_bitmap(
         }
     }
     let top = (baseline - ((max_h as i32 - dst_h as i32) / 2)).max(dst_h as i32 - 2);
-    (dst_w, dst_h, out, ((max_w - dst_w) / 2) as i32, top)
+    (dst_w, dst_h, ((max_w - dst_w) / 2) as i32, top)
 }

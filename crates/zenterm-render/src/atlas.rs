@@ -17,8 +17,10 @@ fn fresh_epoch() -> u64 {
 }
 
 pub struct ShelfAtlas {
+    pub id: u64,
     pub width: u32,
     pub height: u32,
+    first_dim: u32,
     pub max_dim: u32,
     pub channels: usize,
     pub data: Vec<u8>,
@@ -38,12 +40,35 @@ pub struct ShelfAtlas {
 impl ShelfAtlas {
     pub fn new(initial_dim: u32, max_dim: u32, channels: usize) -> Self {
         Self {
+            id: fresh_epoch(),
             width: initial_dim,
             height: initial_dim,
+            first_dim: initial_dim,
             max_dim,
             channels,
             data: vec![0u8; (initial_dim * initial_dim) as usize * channels],
             dirty: true,
+            epoch: fresh_epoch(),
+            generation: 0,
+            log: Vec::new(),
+            cursor_x: 1,
+            cursor_y: 1,
+            row_height: 0,
+        }
+    }
+
+    /// Creates an atlas that allocates neither CPU backing memory nor GPU texture
+    /// until the first glyph is inserted.
+    pub fn new_lazy(first_dim: u32, max_dim: u32, channels: usize) -> Self {
+        Self {
+            id: fresh_epoch(),
+            width: 0,
+            height: 0,
+            first_dim: first_dim.max(16),
+            max_dim,
+            channels,
+            data: Vec::new(),
+            dirty: false,
             epoch: fresh_epoch(),
             generation: 0,
             log: Vec::new(),
@@ -97,6 +122,18 @@ impl ShelfAtlas {
             });
         }
 
+        if self.width == 0 || self.height == 0 {
+            let dim = self.first_dim;
+            self.width = dim;
+            self.height = dim;
+            self.data = vec![0u8; (dim * dim) as usize * self.channels];
+            self.epoch = fresh_epoch();
+            self.log.clear();
+            self.cursor_x = 1;
+            self.cursor_y = 1;
+            self.row_height = 0;
+        }
+
         let pad = 1;
         if self.cursor_x + w + pad > self.width {
             self.cursor_x = 1;
@@ -125,7 +162,19 @@ impl ShelfAtlas {
         }
         self.dirty = true;
         self.generation += 1;
-        self.log.push((self.generation, y, y + h));
+        let y1 = y + h;
+        if let Some(last) = self.log.last_mut() {
+            if last.1 == y && last.2 == y1 {
+                last.0 = self.generation;
+            } else if self.log.len() >= 4096 {
+                self.epoch = fresh_epoch();
+                self.log.clear();
+            } else {
+                self.log.push((self.generation, y, y1));
+            }
+        } else {
+            self.log.push((self.generation, y, y1));
+        }
 
         Some(AtlasEntry {
             x,

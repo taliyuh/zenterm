@@ -240,7 +240,7 @@ quiet_after_min = 5
 inactive_dim = 0.35
 
 [terminal]
-scrollback_lines = 30000
+scrollback_lines = 10000
 cursor_style = "bar"
 cursor_blink = true
 visual_bell = true

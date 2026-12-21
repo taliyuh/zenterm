@@ -29,7 +29,7 @@ size = 16.5
         let parsed = parse_config_str(input).expect("parse partial");
         assert_eq!(parsed.font.size, 16.5);
         assert_eq!(parsed.font.family, "Fira Code");
-        assert_eq!(parsed.terminal.scrollback_lines, 30_000);
+        assert_eq!(parsed.terminal.scrollback_lines, 10_000);
         assert_eq!(parsed.security.osc52, Osc52Policy::WriteOnly);
     }
 
