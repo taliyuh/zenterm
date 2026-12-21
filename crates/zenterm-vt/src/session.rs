@@ -294,8 +294,20 @@ impl TerminalSession {
                 }
                 match &ev {
                     VtEvent::PromptMark(mark) => {
-                        let cursor_line = self.term.grid().cursor.point.line.0;
-                        self.zones.on_mark(cursor_line, *mark);
+                        let cursor = self.term.grid().cursor.point;
+                        self.zones.on_mark(cursor.line.0, *mark);
+                        if matches!(mark, PromptMark::CommandInputStart) {
+                            if let Some(z) = self.zones.zones.last_mut() {
+                                z.command_col = cursor.column.0;
+                            }
+                        }
+                        if matches!(mark, PromptMark::CommandFinished { .. }) && cursor.column.0 > 0 {
+                            // Output without a trailing newline: its last line is
+                            // the one the cursor sits on.
+                            if let Some(z) = self.zones.zones.last_mut() {
+                                z.output_end = Some((cursor.line.0, cursor.column.0));
+                            }
+                        }
                         self.on_prompt_mark(*mark);
                     }
                     VtEvent::HyperlinkStart { id, uri } => {
@@ -710,6 +722,169 @@ impl TerminalSession {
             sel.update(point, Side::Right);
             self.dirty = true;
         }
+    }
+
+    /// Moves the far end of the current selection to the cell (Shift+click),
+    /// or starts a new selection there when nothing is selected. The other end
+    /// stays where it was, even if it has scrolled out of view.
+    pub fn extend_selection(&mut self, col: usize, row: usize) {
+        let point = self.viewport_to_grid_point(col, row);
+        let Some(sel) = &mut self.term.selection else {
+            self.start_simple_selection(col, row);
+            return;
+        };
+        sel.update(point, Side::Right);
+        // When the click lands before the anchor, include the clicked cell.
+        let before_anchor = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .is_some_and(|r| point < r.start);
+        if before_anchor {
+            if let Some(sel) = &mut self.term.selection {
+                sel.update(point, Side::Left);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// First line and last cell (inclusive) of the output of the command in
+    /// zone `idx`, with trailing blank lines dropped. `None` when it printed
+    /// nothing or its output has scrolled out of the scrollback.
+    fn zone_output_bounds(&self, idx: usize) -> Option<(i32, Point)> {
+        let zones = &self.zones.zones;
+        let z = zones.get(idx)?;
+        let start = z.output_start_line?.max(self.term.topmost_line().0);
+        let next_prompt = zones.get(idx + 1).map(|n| n.prompt_line);
+        let last_col = self.term.last_column();
+        // Output that stops mid-line (no trailing newline, or still running).
+        let partial = match (z.output_end, z.finished_line.or(next_prompt)) {
+            (Some(end), _) => Some(end),
+            (None, Some(_)) => None,
+            (None, None) => {
+                let c = self.term.grid().cursor.point;
+                Some((c.line.0, c.column.0))
+            }
+        };
+        if let Some((line, col)) = partial.filter(|&(_, col)| col > 0) {
+            return (line >= start).then(|| (start, Point::new(Line(line), Column(col - 1))));
+        }
+        let mut end_excl = match partial {
+            Some((line, _)) => line,
+            None => z.finished_line.or(next_prompt)?,
+        };
+        if let Some(np) = next_prompt {
+            end_excl = end_excl.min(np);
+        }
+        let mut end = end_excl.min(self.term.bottommost_line().0 + 1) - 1;
+        let grid = self.term.grid();
+        while end >= start
+            && grid[Line(end)]
+                .into_iter()
+                .all(|c| c.c == ' ' || c.c == '\0' || c.flags.contains(Flags::WIDE_CHAR_SPACER))
+        {
+            end -= 1;
+        }
+        (end >= start).then(|| (start, Point::new(Line(end), last_col)))
+    }
+
+    /// Bounds of a command together with its output: from where the typed
+    /// command starts (after the prompt) to the output's last cell. Falls back
+    /// to the output alone when the shell did not mark the command (OSC
+    /// 133;B) or the command has scrolled out of the scrollback.
+    fn zone_block_bounds(&self, idx: usize) -> Option<(Point, Point)> {
+        let (out_start, end) = self.zone_output_bounds(idx)?;
+        let z = &self.zones.zones[idx];
+        let start = match z.command_line {
+            Some(l) if l < out_start && l >= self.term.topmost_line().0 => {
+                Point::new(Line(l), Column(z.command_col.min(self.term.last_column().0)))
+            }
+            _ => Point::new(Line(out_start), Column(0)),
+        };
+        Some((start, end))
+    }
+
+    /// Index of the prompt block (prompt, command and its output) that holds
+    /// the viewport row.
+    fn zone_at_row(&self, row: usize) -> Option<usize> {
+        let line = self.viewport_to_grid_point(0, row).line.0;
+        self.zones
+            .zones
+            .partition_point(|z| z.prompt_line <= line)
+            .checked_sub(1)
+    }
+
+    fn select_range(&mut self, start: Point, end: Point) {
+        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+        sel.update(end, Side::Right);
+        self.term.selection = Some(sel);
+        self.dirty = true;
+    }
+
+    /// Selects a command and its output, for the prompt block that holds the viewport row
+    /// (clicking its prompt line counts too). Returns the number of lines, or
+    /// `None` when there is no shell-integration output there.
+    pub fn select_output_at(&mut self, row: usize) -> Option<usize> {
+        let (start, end) = self.zone_at_row(row).and_then(|i| self.zone_block_bounds(i))?;
+        self.select_range(start, end);
+        Some((end.line.0 - start.line.0 + 1) as usize)
+    }
+
+    fn zone_output_text(&self, idx: usize) -> Option<(String, usize)> {
+        let (start, end) = self.zone_block_bounds(idx)?;
+        let text = self.term.bounds_to_string(start, end);
+        Some((text.trim_end_matches('\n').to_string(), (end.line.0 - start.line.0 + 1) as usize))
+    }
+
+    /// Line count of a command and its output, for the prompt block that holds the
+    /// viewport row, without copying its text.
+    pub fn output_lines_at(&self, row: usize) -> Option<usize> {
+        let (start, end) = self.zone_block_bounds(self.zone_at_row(row)?)?;
+        Some((end.line.0 - start.line.0 + 1) as usize)
+    }
+
+    pub fn has_last_output(&self) -> bool {
+        self.last_output_zone().is_some()
+    }
+
+    /// Text and line count of a command and its output, for the prompt block that holds
+    /// the viewport row.
+    pub fn output_text_at(&self, row: usize) -> Option<(String, usize)> {
+        self.zone_output_text(self.zone_at_row(row)?)
+    }
+
+    /// Newest zone whose output is still in scrollback (the running command's
+    /// output so far, if it has printed any).
+    fn last_output_zone(&self) -> Option<usize> {
+        // Only the newest few blocks are worth looking at: an empty output is
+        // common (`cd`), but hundreds of them in a row are not.
+        let n = self.zones.zones.len();
+        (n.saturating_sub(64)..n).rev().find(|&i| self.zone_output_bounds(i).is_some())
+    }
+
+    /// Text and line count of the most recent command and its output.
+    pub fn last_output_text(&self) -> Option<(String, usize)> {
+        self.zone_output_text(self.last_output_zone()?)
+    }
+
+    /// Selects the most recent command and its output and scrolls so its first line
+    /// is in view. Returns its line count.
+    pub fn select_last_output(&mut self) -> Option<usize> {
+        let (start, end) = self.zone_block_bounds(self.last_output_zone()?)?;
+        self.select_range(start, end);
+        let start = start.line.0;
+        let top = -(self.term.grid().display_offset() as i32);
+        let bottom = top + self.term.screen_lines() as i32 - 1;
+        if start < top || start > bottom {
+            let max_history = self.term.grid().history_size() as i32;
+            self.scroll_to_offset((-start).clamp(0, max_history) as usize);
+        }
+        Some((end.line.0 - start + 1) as usize)
     }
 
     pub fn clear_selection(&mut self) {

@@ -133,6 +133,7 @@ impl ZenWindow {
         s3.append(Some("Copy"), Some("win.copy"));
         s3.append(Some("Paste"), Some("win.paste"));
         s3.append(Some("Copy All Scrollback"), Some("win.copy-all"));
+        s3.append(Some("Copy Last Command and Output"), Some("win.copy-last-output"));
         menu_model.append_section(None, &s3);
         let s4 = gtk4::gio::Menu::new();
         s4.append(Some("Preferences…"), Some("win.settings"));
@@ -943,7 +944,7 @@ impl ZenWindow {
             return;
         }
         let mut items = Vec::new();
-        let actions: [(&str, &str, &str); 26] = [
+        let actions: [(&str, &str, &str); 28] = [
             ("New Tab", "win.new-tab", "Ctrl+Shift+T"),
             ("New Window", "win.new-window", "Ctrl+Shift+N"),
             ("Move Tab to New Window", "win.move-tab-to-new-window", ""),
@@ -968,6 +969,8 @@ impl ZenWindow {
             ("Copy Selection", "win.copy", "Ctrl+Shift+C"),
             ("Paste Clipboard", "win.paste", "Ctrl+Shift+V"),
             ("Copy All Scrollback", "win.copy-all", "Ctrl+Shift+A"),
+            ("Copy Last Command and Output", "win.copy-last-output", "Ctrl+Shift+Y"),
+            ("Select Last Command and Output", "win.select-last-output", ""),
             ("Clear Scrollback", "win.clear-scrollback", ""),
             ("Open Settings", "win.settings", "Ctrl+,"),
         ];
@@ -2002,6 +2005,46 @@ impl ZenWindow {
             Box::new(move || {
                 if let Some(p) = zw.active_pane() {
                     p.copy_all_scrollback();
+                }
+            }),
+        );
+
+        let zw = self.clone();
+        add_action(
+            "copy-last-output",
+            Box::new(move || {
+                if let Some(p) = zw.active_pane() {
+                    p.copy_last_output();
+                }
+            }),
+        );
+
+        let zw = self.clone();
+        add_action(
+            "select-last-output",
+            Box::new(move || {
+                if let Some(p) = zw.active_pane() {
+                    p.select_last_output();
+                }
+            }),
+        );
+
+        let zw = self.clone();
+        add_action(
+            "copy-output-here",
+            Box::new(move || {
+                if let Some(p) = zw.active_pane() {
+                    p.copy_context_output();
+                }
+            }),
+        );
+
+        let zw = self.clone();
+        add_action(
+            "select-output-here",
+            Box::new(move || {
+                if let Some(p) = zw.active_pane() {
+                    p.select_context_output();
                 }
             }),
         );

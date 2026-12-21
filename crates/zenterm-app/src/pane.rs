@@ -246,6 +246,12 @@ struct PaneState {
     on_user_input: Option<Rc<dyn Fn(&[u8])>>,
     handle_widgets: Option<PaneHandleWidgets>,
     handle_hovered: bool,
+    /// Pointer position while a mouse selection is being dragged.
+    drag_select_pos: Option<(f64, f64)>,
+    /// Scrolls the view while a selection drag is held near the top or bottom.
+    drag_autoscroll: Option<glib::SourceId>,
+    /// Viewport row the context menu was opened on.
+    context_row: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -396,6 +402,9 @@ impl ZenPane {
             scrollbar_visible: false,
             scrollbar_hovered: false,
             scrollbar_dragging: false,
+            drag_select_pos: None,
+            drag_autoscroll: None,
+            context_row: None,
             scrollbar_hide_source: None,
             hovered_link: None,
             ctrl_held: false,
@@ -1012,6 +1021,138 @@ impl ZenPane {
         }
     }
 
+    fn set_clipboard(text: &str) {
+        if let Some(display) = gtk4::gdk::Display::default() {
+            display.clipboard().set_text(text);
+        }
+    }
+
+    fn lines_label(n: usize) -> String {
+        if n == 1 { "1 line".to_string() } else { format!("{n} lines") }
+    }
+
+    /// Copies the most recent command's output (needs shell integration).
+    pub fn copy_last_output(&self) {
+        let out = self.state.borrow().terminal.lock_ui().session.last_output_text();
+        match out {
+            Some((text, n)) => {
+                Self::set_clipboard(&text);
+                self.notify_hud(format!("Copied command and output ({})", Self::lines_label(n)));
+            }
+            None => self.notify_hud("No command output to copy".to_string()),
+        }
+    }
+
+    /// Selects the most recent command's output and scrolls to its start.
+    pub fn select_last_output(&self) {
+        let n = self.state.borrow().terminal.lock_ui().session.select_last_output();
+        match n {
+            Some(n) => {
+                self.notify_hud(format!("Selected command and output ({})", Self::lines_label(n)));
+                self.wake_scrollbar();
+                self.scrollbar.queue_draw();
+                self.gl_area.queue_render();
+            }
+            None => self.notify_hud("No command output to select".to_string()),
+        }
+    }
+
+    /// Copies the output of the command under the last right-click.
+    pub fn copy_context_output(&self) {
+        let Some(row) = self.state.borrow_mut().context_row.take() else {
+            return self.copy_last_output();
+        };
+        let out = self.state.borrow().terminal.lock_ui().session.output_text_at(row);
+        if let Some((text, n)) = out {
+            Self::set_clipboard(&text);
+            self.notify_hud(format!("Copied command and output ({})", Self::lines_label(n)));
+        }
+    }
+
+    /// Selects the output of the command under the last right-click.
+    pub fn select_context_output(&self) {
+        let Some(row) = self.state.borrow_mut().context_row.take() else {
+            return self.select_last_output();
+        };
+        let n = self.state.borrow().terminal.lock_ui().session.select_output_at(row);
+        if let Some(n) = n {
+            self.notify_hud(format!("Selected command and output ({})", Self::lines_label(n)));
+            self.gl_area.queue_render();
+        }
+    }
+
+    /// Moves the dragged selection's end to the pointer, after the view
+    /// scrolled under it (wheel or edge autoscroll).
+    fn follow_drag_pointer(&self) {
+        let Some((x, y)) = self.state.borrow().drag_select_pos else {
+            return;
+        };
+        if let Some((col, row)) = self.pixel_to_cell(x, y) {
+            self.state.borrow().terminal.lock_ui().session.update_selection(col, row);
+        }
+    }
+
+    /// Lines per tick to autoscroll for a selection drag at height `y`:
+    /// negative scrolls toward the bottom, 0 when away from the edges.
+    fn drag_autoscroll_speed(&self, y: f64) -> i32 {
+        const EDGE: f64 = 14.0;
+        let h = self.gl_area.height() as f64;
+        let over = if y < EDGE {
+            EDGE - y
+        } else if y > h - EDGE {
+            -(y - (h - EDGE))
+        } else {
+            return 0;
+        };
+        // Faster the further past the edge, capped.
+        let lines = (1.0 + over.abs() / 24.0).min(12.0) as i32;
+        lines * over.signum() as i32
+    }
+
+    fn update_drag_autoscroll(&self) {
+        let Some((_, y)) = self.state.borrow().drag_select_pos else {
+            return self.stop_drag_autoscroll();
+        };
+        if self.drag_autoscroll_speed(y) == 0 {
+            return self.stop_drag_autoscroll();
+        }
+        if self.state.borrow().drag_autoscroll.is_some() {
+            return;
+        }
+        let pane = self.clone();
+        let src = glib::timeout_add_local(Duration::from_millis(40), move || {
+            let speed = match pane.state.borrow().drag_select_pos {
+                Some((_, y)) => pane.drag_autoscroll_speed(y),
+                None => 0,
+            };
+            if speed == 0 {
+                pane.state.borrow_mut().drag_autoscroll = None;
+                return glib::ControlFlow::Break;
+            }
+            let moved = {
+                let st = pane.state.borrow();
+                let mut term = st.terminal.lock_ui();
+                let before = term.session.display_offset();
+                term.session.scroll_display(speed);
+                term.session.display_offset() != before
+            };
+            if moved {
+                pane.follow_drag_pointer();
+                pane.wake_scrollbar();
+                pane.scrollbar.queue_draw();
+                pane.gl_area.queue_render();
+            }
+            glib::ControlFlow::Continue
+        });
+        self.state.borrow_mut().drag_autoscroll = Some(src);
+    }
+
+    fn stop_drag_autoscroll(&self) {
+        if let Some(src) = self.state.borrow_mut().drag_autoscroll.take() {
+            src.remove();
+        }
+    }
+
     pub fn copy_all_scrollback(&self) {
         let text = self
             .state
@@ -1615,9 +1756,17 @@ impl ZenPane {
             {
                 let st = state_rc.borrow();
                 let mut term = st.terminal.lock_ui();
+                let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
                 match n_press {
+                    1 if shift => term.session.extend_selection(col, row),
                     2 => term.session.select_word(col, row),
                     3 => term.session.select_line(col, row),
+                    // Fourth click: the whole output of the command under it.
+                    4 => {
+                        if term.session.select_output_at(row).is_none() {
+                            term.session.select_line(col, row);
+                        }
+                    }
                     _ => term.session.start_simple_selection(col, row),
                 }
             }
@@ -1640,12 +1789,22 @@ impl ZenPane {
             let Some((sx, sy)) = gesture.start_point() else {
                 return;
             };
-            if let Some((col, row)) = pane_clone.pixel_to_cell(sx + dx, sy + dy) {
-                state_rc.borrow().terminal.lock_ui().session.update_selection(col, row);
-                if let Some(gl) = gl_weak.upgrade() {
-                    gl.queue_render();
-                }
+            state_rc.borrow_mut().drag_select_pos = Some((sx + dx, sy + dy));
+            pane_clone.follow_drag_pointer();
+            pane_clone.update_drag_autoscroll();
+            if let Some(gl) = gl_weak.upgrade() {
+                gl.queue_render();
             }
+        });
+        let pane_clone = self.clone();
+        drag_sel.connect_drag_end(move |_, _, _| {
+            pane_clone.state.borrow_mut().drag_select_pos = None;
+            pane_clone.stop_drag_autoscroll();
+        });
+        let pane_clone = self.clone();
+        drag_sel.connect_cancel(move |_, _| {
+            pane_clone.state.borrow_mut().drag_select_pos = None;
+            pane_clone.stop_drag_autoscroll();
         });
         self.gl_area.add_controller(drag_sel);
 
@@ -1662,6 +1821,16 @@ impl ZenPane {
             if let Some(cb) = focus_cb {
                 cb();
             }
+            let row = pane_clone.pixel_to_cell(x, y).map(|(_, r)| r);
+            let (output_here, last_output) = {
+                let st = state_rc.borrow();
+                let term = st.terminal.lock_ui();
+                (
+                    row.and_then(|r| term.session.output_lines_at(r)),
+                    term.session.has_last_output(),
+                )
+            };
+            state_rc.borrow_mut().context_row = row.filter(|_| output_here.is_some());
             let menu = gtk4::gio::Menu::new();
             let sec1 = gtk4::gio::Menu::new();
             sec1.append(Some("Copy"), Some("win.copy"));
@@ -1670,6 +1839,18 @@ impl ZenPane {
             sec1.append(Some("Copy All Scrollback"), Some("win.copy-all"));
             menu.append_section(None, &sec1);
 
+            let sec_out = gtk4::gio::Menu::new();
+            if let Some(n) = output_here {
+                let lines = if n == 1 { "1 line".to_string() } else { format!("{n} lines") };
+                sec_out.append(Some(&format!("Copy Command and Output ({lines})")), Some("win.copy-output-here"));
+                sec_out.append(Some("Select Command and Output"), Some("win.select-output-here"));
+            }
+            if last_output {
+                sec_out.append(Some("Copy Last Command and Output"), Some("win.copy-last-output"));
+            }
+            if sec_out.n_items() > 0 {
+                menu.append_section(None, &sec_out);
+            }
 
             let sec_split = gtk4::gio::Menu::new();
             sec_split.append(Some("Split Right"), Some("win.split-horizontal"));
@@ -1788,6 +1969,8 @@ impl ZenPane {
             let lines = (-dy * 3.0).round() as i32;
             if lines != 0 {
                 pane_clone.state.borrow().terminal.lock_ui().session.scroll_display(lines);
+                // Scrolling mid-drag keeps the selection following the pointer.
+                pane_clone.follow_drag_pointer();
                 pane_clone.wake_scrollbar();
                 pane_clone.gl_area.queue_render();
                 pane_clone.scrollbar.queue_draw();

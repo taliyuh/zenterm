@@ -328,6 +328,7 @@ impl Default for KeybindingsConfig {
             ("Ctrl+Shift+C", "copy"),
             ("Ctrl+Shift+V", "paste"),
             ("Ctrl+Shift+A", "copy_all_scrollback"),
+            ("Ctrl+Shift+Y", "copy_last_output"),
             ("Ctrl+Shift+E", "split_horizontal"),
             ("Ctrl+Shift+O", "split_vertical"),
             ("Ctrl+Shift+Z", "toggle_zoom"),

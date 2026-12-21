@@ -604,6 +604,7 @@ fn register_app_accels(app: &adw::Application) {
     app.set_accels_for_action("win.copy", &["<Ctrl><Shift>c"]);
     app.set_accels_for_action("win.paste", &["<Ctrl><Shift>v"]);
     app.set_accels_for_action("win.copy-all", &["<Ctrl><Shift>a"]);
+    app.set_accels_for_action("win.copy-last-output", &["<Ctrl><Shift>y"]);
     app.set_accels_for_action("win.prev-tab", &["<Ctrl>Page_Up"]);
     app.set_accels_for_action("win.next-tab", &["<Ctrl>Page_Down"]);
     app.set_accels_for_action("win.font-inc", &["<Ctrl>equal", "<Ctrl>plus"]);

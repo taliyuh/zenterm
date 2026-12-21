@@ -541,4 +541,58 @@ mod tests {
         }
     }
 
+    /// Runs one command the way a shell with OSC 133 integration prints it.
+    fn shell_command(s: &mut TerminalSession, cmd: &str, output: &str) {
+        s.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{cmd}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07").as_bytes());
+    }
+
+    #[test]
+    fn copies_and_selects_command_output_across_scrollback() {
+        let mut s = make_session();
+        let long: String = (0..60).map(|i| format!("row {i}\r\n")).collect();
+        shell_command(&mut s, "seq", &long);
+        shell_command(&mut s, "cd /tmp", "");
+        shell_command(&mut s, "printf no-newline", "tail");
+        s.feed(b"\x1b]133;A\x07$ ");
+
+        // Newest output first, even without a trailing newline, together with
+        // the command that printed it (but not the prompt).
+        let (text, lines) = s.last_output_text().unwrap();
+        assert_eq!((text.as_str(), lines), ("printf no-newline\ntail", 2));
+
+        // The 60-line output is longer than the screen: select it from its prompt
+        // line after scrolling up to it.
+        s.scroll_display(10_000);
+        let (text, _) = (0..24)
+            .find_map(|row| {
+                s.select_output_at(row)?;
+                s.selected_text().filter(|t| t.starts_with("seq\nrow 0"))
+            })
+            .map(|t| (t.clone(), t.lines().count()))
+            .expect("seq output selectable");
+        assert_eq!(text.lines().count(), 61);
+        assert!(text.ends_with("row 59"), "{text:?}");
+    }
+
+    #[test]
+    fn shift_click_extends_selection_past_the_viewport() {
+        let mut s = make_session();
+        for i in 0..100 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        // Anchor near the bottom, scroll up, extend from there.
+        s.start_simple_selection(0, 20);
+        s.scroll_display(50);
+        s.extend_selection(0, 0);
+        let text = s.selected_text().unwrap();
+        let first = text.lines().next().unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(first.starts_with("line "), "{first}");
+        assert!(text.lines().count() > 50, "{}", text.lines().count());
+        // Extending again moves only the far end.
+        s.scroll_display(-50);
+        s.extend_selection(5, 22);
+        let text2 = s.selected_text().unwrap();
+        assert!(text2.lines().count() < text.lines().count(), "{last}");
+    }
 }

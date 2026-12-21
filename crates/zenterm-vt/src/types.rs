@@ -315,8 +315,13 @@ impl HyperlinkTable {
 pub struct SemanticZone {
     pub prompt_line: i32,
     pub command_line: Option<i32>,
+    /// Column where the typed command starts on `command_line` (OSC 133;B).
+    pub command_col: usize,
     pub output_start_line: Option<i32>,
     pub finished_line: Option<i32>,
+    /// Where the output stopped when it did not end with a newline: the
+    /// cursor (line, column) at OSC 133;D. The next prompt may share that line.
+    pub output_end: Option<(i32, usize)>,
     pub exit_code: Option<i32>,
 }
 
@@ -341,6 +346,9 @@ impl SemanticZoneTracker {
             if let Some(l) = &mut z.finished_line {
                 *l -= delta;
             }
+            if let Some((l, _)) = &mut z.output_end {
+                *l -= delta;
+            }
         }
         self.zones.retain(|z| z.prompt_line >= min_line);
     }
@@ -351,8 +359,10 @@ impl SemanticZoneTracker {
                 self.zones.push(SemanticZone {
                     prompt_line: abs_line,
                     command_line: None,
+                    command_col: 0,
                     output_start_line: None,
                     finished_line: None,
+                    output_end: None,
                     exit_code: None,
                 });
                 if self.zones.len() > 2000 {
