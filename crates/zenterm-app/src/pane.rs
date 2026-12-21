@@ -246,7 +246,6 @@ struct PaneState {
     on_toggle_zoom: Option<Rc<dyn Fn()>>,
     on_user_input: Option<Rc<dyn Fn(&[u8])>>,
     handle_widgets: Option<PaneHandleWidgets>,
-    handle_hovered: bool,
     /// Pointer position while a mouse selection is being dragged.
     drag_select_pos: Option<(f64, f64)>,
     /// Scrolls the view while a selection drag is held near the top or bottom.
@@ -473,7 +472,6 @@ impl ZenPane {
             on_toggle_zoom: None,
             on_user_input: None,
             handle_widgets: None,
-            handle_hovered: false,
         }));
 
         let pane = Self {
@@ -735,21 +733,6 @@ impl ZenPane {
 
             self.attach_pane_drag_source(&pill, false);
 
-            let hover_ctrl = gtk4::EventControllerMotion::new();
-            let state_h1 = Rc::clone(&self.state);
-            let rev_w1 = revealer.downgrade();
-            hover_ctrl.connect_enter(move |_, _, _| {
-                state_h1.borrow_mut().handle_hovered = true;
-                if let Some(r) = rev_w1.upgrade() {
-                    r.set_reveal_child(true);
-                }
-            });
-            let state_h2 = Rc::clone(&self.state);
-            hover_ctrl.connect_leave(move |_| {
-                state_h2.borrow_mut().handle_hovered = false;
-            });
-            pill.add_controller(hover_ctrl);
-
             revealer.set_child(Some(&pill));
             {
                 let mut st = self.state.borrow_mut();
@@ -762,7 +745,6 @@ impl ZenPane {
         } else {
             let old = {
                 let mut st = self.state.borrow_mut();
-                st.handle_hovered = false;
                 st.handle_widgets.take()
             };
             if let Some(hw) = old {
@@ -1966,13 +1948,22 @@ impl ZenPane {
             let sec_split = gtk4::gio::Menu::new();
             sec_split.append(Some("Split Right"), Some("win.split-horizontal"));
             sec_split.append(Some("Split Down"), Some("win.split-vertical"));
-            sec_split.append(Some("Zoom Pane"), Some("win.toggle-zoom"));
-            sec_split.append(Some("Pop Out to New Tab"), Some("win.break-pane-to-tab"));
-            sec_split.append(Some("Pop Out to New Window"), Some("win.break-pane-to-window"));
-            sec_split.append(Some("Rotate Split"), Some("win.rotate-split"));
-            sec_split.append(Some("Equalize Splits"), Some("win.equalize-splits"));
-            sec_split.append(Some("Unsplit All Panes"), Some("win.unsplit-tab"));
-            sec_split.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
+            // The rest go in a submenu, to keep the menu short.
+            let pane_menu = gtk4::gio::Menu::new();
+            let pane_view = gtk4::gio::Menu::new();
+            pane_view.append(Some("Zoom Pane"), Some("win.toggle-zoom"));
+            pane_view.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
+            pane_menu.append_section(None, &pane_view);
+            let pane_out = gtk4::gio::Menu::new();
+            pane_out.append(Some("Pop Out to New Tab"), Some("win.break-pane-to-tab"));
+            pane_out.append(Some("Pop Out to New Window"), Some("win.break-pane-to-window"));
+            pane_menu.append_section(None, &pane_out);
+            let pane_layout = gtk4::gio::Menu::new();
+            pane_layout.append(Some("Rotate Split"), Some("win.rotate-split"));
+            pane_layout.append(Some("Equalize Splits"), Some("win.equalize-splits"));
+            pane_layout.append(Some("Unsplit All Panes"), Some("win.unsplit-tab"));
+            pane_menu.append_section(None, &pane_layout);
+            sec_split.append_submenu(Some("Pane"), &pane_menu);
             menu.append_section(None, &sec_split);
 
             let sec_tools = gtk4::gio::Menu::new();
@@ -1985,14 +1976,7 @@ impl ZenPane {
             sec2.append(Some("Close Pane"), Some("win.close-tab"));
             menu.append_section(None, &sec2);
 
-            let pop = gtk4::PopoverMenu::from_model(Some(&menu));
-            pop.set_parent(&pane_clone.gl_area);
-            pop.set_has_arrow(false);
-            pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            pop.connect_closed(|p| {
-                p.unparent();
-            });
-            pop.popup();
+            crate::overlays::show_context_menu(&pane_clone.gl_area, &menu, x, y);
         });
         self.gl_area.add_controller(right_click);
 
@@ -2012,26 +1996,13 @@ impl ZenPane {
                 .and_then(|(c, r)| state_rc.borrow().terminal.lock_ui().session.hyperlink_at(c, r));
             let width = pane_clone.gl_area.width().max(1) as f64;
             let rel_x = x / width;
-            let (changed, hover_cb, handle_rev, show_handle) = {
+            let (changed, hover_cb) = {
                 let mut st = state_rc.borrow_mut();
                 let changed = st.hovered_link != link || st.ctrl_held != is_ctrl;
                 st.hovered_link = link.clone();
                 st.ctrl_held = is_ctrl;
-                let (hr, sh) = if let Some(hw) = &st.handle_widgets {
-                    let show = y <= 34.0 || st.handle_hovered;
-                    if hw.revealer.reveals_child() != show {
-                        (Some(hw.revealer.clone()), show)
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                };
-                (changed, st.on_hover_link.clone(), hr, sh)
+                (changed, st.on_hover_link.clone())
             };
-            if let Some(rev) = handle_rev {
-                rev.set_reveal_child(show_handle);
-            }
             if let Some(gl) = gl_weak.upgrade() {
                 if link.is_some() && is_ctrl {
                     gl.set_cursor_from_name(Some("pointer"));
@@ -2050,31 +2021,43 @@ impl ZenPane {
         });
         let state_rc = Rc::clone(&self.state);
         motion.connect_leave(move |_| {
-            let (hover_cb, hide_rev) = {
+            let hover_cb = {
                 let mut st = state_rc.borrow_mut();
-                let cb = if st.hovered_link.take().is_some() {
+                if st.hovered_link.take().is_some() {
                     st.on_hover_link.clone()
                 } else {
                     None
-                };
-                let hr = if !st.handle_hovered {
-                    st.handle_widgets
-                        .as_ref()
-                        .filter(|hw| hw.revealer.reveals_child())
-                        .map(|hw| hw.revealer.clone())
-                } else {
-                    None
-                };
-                (cb, hr)
+                }
             };
-            if let Some(rev) = hide_rev {
-                rev.set_reveal_child(false);
-            }
             if let Some(cb) = hover_cb {
                 cb(None, 0.5);
             }
         });
         self.gl_area.add_controller(motion);
+
+        // The pane's handle shows while the pointer is near the top. The whole
+        // pane decides: the terminal is left as soon as the handle appears
+        // under the pointer, which would hide it again.
+        let near_top = gtk4::EventControllerMotion::new();
+        near_top.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let handle = |state: &Rc<RefCell<PaneState>>| {
+            let st = state.borrow();
+            st.handle_widgets.as_ref().map(|hw| hw.revealer.clone())
+        };
+        let state_rc = Rc::clone(&self.state);
+        near_top.connect_motion(move |_, _, y| {
+            if let Some(rev) = handle(&state_rc) {
+                let reach = rev.height() + 2 * rev.margin_top();
+                rev.set_reveal_child(y <= f64::from(reach.max(34)));
+            }
+        });
+        let state_rc = Rc::clone(&self.state);
+        near_top.connect_leave(move |_| {
+            if let Some(rev) = handle(&state_rc) {
+                rev.set_reveal_child(false);
+            }
+        });
+        self.root.add_controller(near_top);
 
         // Mouse wheel scrollback
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
@@ -2215,13 +2198,12 @@ fn tick_process_context(state_rc: &Rc<RefCell<PaneState>>) {
         let mut st = state_rc.borrow_mut();
         let fg_pid = st.pty.foreground_pid().unwrap_or(st.pty.child_pid() as i32);
         let mut ctx = inspect_foreground_pid(fg_pid, &st.local_user);
+        // The process's own directory isn't readable (e.g. it runs as root):
+        // use the last one the shell reported. Otherwise "no branch" means the
+        // directory isn't in a repository.
         if ctx.cwd.is_none() {
             ctx.cwd = st.cwd.clone();
-        }
-        if ctx.git_branch.is_none() {
-            if let Some(cwd) = &st.cwd {
-                ctx.git_branch = zenterm_pty::git_branch_for_path(cwd);
-            }
+            ctx.git_branch = ctx.cwd.as_deref().and_then(zenterm_pty::git_branch_for_path);
         }
         if ctx == st.proc_ctx {
             return;

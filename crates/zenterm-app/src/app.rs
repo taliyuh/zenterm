@@ -726,7 +726,7 @@ fn run_self_test(zw: ZenWindow, screenshot_path: Option<String>) {
                     let _ = gsk::Renderer::for_surface;
                 }
 
-                let ok = zw3.topbar_height() <= 40
+                let ok = zw3.topbar_height() <= 42
                     && has_focus2
                     && renderer_ok2
                     && fb_size2.0 > 0

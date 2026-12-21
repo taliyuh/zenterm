@@ -4,8 +4,9 @@
   --zen-elevated: #2A2A2D;
   --zen-elevated-inset: #1E1E20;
   --zen-text-1: rgba(255, 255, 255, 0.92);
-  --zen-text-2: rgba(255, 255, 255, 0.62);
-  --zen-text-3: rgba(255, 255, 255, 0.42);
+  --zen-text-2: rgba(255, 255, 255, 0.70);
+  --zen-text-3: rgba(255, 255, 255, 0.56);
+  --zen-mark: rgba(255, 255, 255, 0.42);
   --zen-hairline: rgba(255, 255, 255, 0.07);
   --zen-border-strong: rgba(255, 255, 255, 0.14);
   --zen-tab-hover: rgba(255, 255, 255, 0.045);
@@ -23,6 +24,9 @@
   --card-bg-color: var(--zen-elevated);
   --accent-bg-color: var(--zen-accent);
   --accent-color: var(--zen-accent-text);
+  --sidebar-bg-color: var(--zen-shell);
+  --sidebar-backdrop-color: var(--zen-shell);
+  --sidebar-border-color: var(--zen-hairline);
 }
 
 window.zen.zen-ctx-container { background-color: #1F1B17; }

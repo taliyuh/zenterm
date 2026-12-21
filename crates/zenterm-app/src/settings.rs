@@ -1,10 +1,11 @@
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use zenterm_config::{
     ColorScheme, Config, ConfigManager, ContextTint, CursorStyleConfig, Density, LightCanvas,
-    Osc52Policy, PaneDragModifier, PasteGuardMode,
+    Osc52Policy, PaneDragModifier, PasteGuardMode, RgbColor, ThemePalette,
 };
 
 pub fn open_settings_window<F, O>(
@@ -76,14 +77,15 @@ where
     sidebar_toolbar.set_content(Some(&sidebar_scroll));
 
     let footer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    footer_box.set_margin_top(8);
-    footer_box.set_margin_bottom(12);
-    footer_box.set_margin_start(12);
-    footer_box.set_margin_end(12);
+    footer_box.set_margin_top(6);
+    footer_box.set_margin_bottom(6);
+    footer_box.set_margin_start(6);
+    footer_box.set_margin_end(6);
 
     let sync_lbl = gtk4::Label::new(Some("● Synced · config.toml"));
     sync_lbl.add_css_class("zen-palette-sub");
     sync_lbl.set_xalign(0.0);
+    sync_lbl.set_margin_start(16);
 
     let open_cfg_btn = gtk4::Button::with_label("Open config.toml");
     let open_cb = on_open_in_editor.clone();
@@ -132,14 +134,18 @@ where
     stack.add_named(&build_security_page(&cfg, apply_edit), Some("security"));
 
     let stack_c = stack.clone();
+    let content_page = adw::NavigationPage::new(&content_toolbar, categories[0].1);
+    let content_page_c = content_page.clone();
     sidebar_list.connect_row_selected(move |_, row| {
         if let Some(r) = row {
             stack_c.set_visible_child_name(&r.widget_name());
+            if let Some((_, title, _)) = categories.get(r.index() as usize) {
+                content_page_c.set_title(title);
+            }
         }
     });
 
     content_toolbar.set_content(Some(&stack));
-    let content_page = adw::NavigationPage::new(&content_toolbar, "Preferences");
 
     split.set_sidebar(Some(&sidebar_page));
     split.set_content(Some(&content_page));
@@ -169,6 +175,34 @@ fn wrap_pref_page(page: &adw::PreferencesPage) -> gtk4::ScrolledWindow {
     sc
 }
 
+/// Sample terminal lines in the colors the terminal itself uses.
+fn preview_markup(theme: &ThemePalette) -> String {
+    let ansi = |i: usize| theme.ansi.colors[i].to_hex();
+    let sel = theme.selection_bg;
+    let selection = theme
+        .canvas
+        .mix(RgbColor::new(sel.r, sel.g, sel.b), sel.a)
+        .to_hex();
+    format!(
+        "<span font_family='monospace' line_height='1.2' foreground='{fg}'>\
+         <b><span foreground='{blue}'>~/ws/zenterm</span></b> <span foreground='{grey}'>main</span> \
+         <span foreground='{green}'>❯</span> cargo test --workspace\n\
+         <span foreground='{green}'>test result: ok.</span> 20 passed; 0 failed  \
+         <span background='{selection}'>selection</span>\n\
+         <span foreground='{yellow}'>warning:</span> none  ·  \
+         <span background='{hit_bg}' foreground='{hit_fg}'>search hit</span>  ·  \
+         <span foreground='{container}'>󰡨 ros-humble</span></span>",
+        fg = theme.fg.to_hex(),
+        blue = ansi(4),
+        grey = ansi(8),
+        green = ansi(2),
+        yellow = ansi(3),
+        hit_bg = theme.search_current_bg.to_hex(),
+        hit_fg = theme.search_current_fg.to_hex(),
+        container = theme.container.text.to_hex(),
+    )
+}
+
 fn build_appearance_page<F>(cfg: &Config, apply_edit: F) -> gtk4::ScrolledWindow
 where
     F: Fn(&[&str], toml_edit::Item) + Clone + 'static,
@@ -187,24 +221,37 @@ where
     inner.set_margin_start(16);
     inner.set_margin_end(16);
 
-    let l1 = gtk4::Label::new(None);
-    l1.set_xalign(0.0);
-    l1.set_markup("<span font_family='monospace'><b><span foreground='#409CFF'>~/ws/zenterm</span></b> <span foreground='#7A7A7F'>main</span> <span foreground='#63D07A'>❯</span> cargo test --workspace</span>");
-    let l2 = gtk4::Label::new(None);
-    l2.set_xalign(0.0);
-    l2.set_markup("<span font_family='monospace'><span foreground='#63D07A'>test result: ok.</span> 20 passed; 0 failed  <span background='#409CFF30'>selection</span></span>");
-    let l3 = gtk4::Label::new(None);
-    l3.set_xalign(0.0);
-    l3.set_markup("<span font_family='monospace'><span foreground='#F2C55C'>warning:</span> none  ·  <span background='#FFD426' foreground='#1D1D1F'>search hit</span>  ·  <span foreground='#FF9F0A'>󰡨 ros-humble</span></span>");
-    inner.append(&l1);
-    inner.append(&l2);
-    inner.append(&l3);
+    let lines = gtk4::Label::new(None);
+    lines.set_xalign(0.0);
+    // Without a minimum width this page is as wide as the others.
+    lines.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let appearance = cfg.appearance.clone();
+    let lines_w = lines.downgrade();
+    let paint = move |style: &adw::StyleManager| {
+        if let Some(lines) = lines_w.upgrade() {
+            let theme = if style.is_dark() {
+                ThemePalette::dark(&appearance)
+            } else {
+                ThemePalette::light(&appearance)
+            };
+            lines.set_markup(&preview_markup(&theme));
+        }
+    };
+    let style = adw::StyleManager::default();
+    paint(&style);
+    let on_dark = RefCell::new(Some(style.connect_dark_notify(paint)));
+    lines.connect_destroy(move |_| {
+        if let Some(id) = on_dark.take() {
+            adw::StyleManager::default().disconnect(id);
+        }
+    });
+    inner.append(&lines);
     card.append(&inner);
     preview_group.add(&card);
     page.add(&preview_group);
 
     let grp = adw::PreferencesGroup::new();
-    grp.set_title("Theme & Frame");
+    grp.set_title("Theme &amp; Frame");
 
     let scheme_row = make_combo(
         "Color Scheme",
@@ -378,7 +425,7 @@ where
 {
     let page = adw::PreferencesPage::new();
     let grp = adw::PreferencesGroup::new();
-    grp.set_title("Tabs & Splits");
+    grp.set_title("Tabs &amp; Splits");
 
     grp.add(&make_switch(
         "Save Tabs Between Sessions",
@@ -516,7 +563,7 @@ where
 
     grp.add(&make_switch(
         "Auto Shell Integration",
-        "Zero-edit OSC 7 CWD & OSC 133 prompt integration for bash/zsh/fish",
+        "Zero-edit OSC 7 CWD &amp; OSC 133 prompt integration for bash/zsh/fish",
         cfg.terminal.auto_shell_integration,
         {
             let ae = apply_edit.clone();
@@ -604,7 +651,7 @@ where
 {
     let page = adw::PreferencesPage::new();
     let grp = adw::PreferencesGroup::new();
-    grp.set_title("Clipboard & Escape Sequence Hardening");
+    grp.set_title("Clipboard &amp; Escape Sequence Hardening");
 
     grp.add(&make_combo(
         "Safe Paste Guard",

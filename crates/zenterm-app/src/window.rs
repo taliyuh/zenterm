@@ -79,13 +79,18 @@ impl ZenWindow {
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         overlay.set_child(Some(&root_box));
 
-        // Unified 48px CSD headerbar inside GtkWindowHandle (never call set_titlebar!)
+        // Unified CSD headerbar inside GtkWindowHandle (never call set_titlebar!)
         let win_handle = gtk4::WindowHandle::new();
-        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         topbar.add_css_class("zen-topbar");
         win_handle.set_child(Some(&topbar));
 
         let start_controls = gtk4::WindowControls::new(gtk4::PackType::Start);
+        start_controls
+            .bind_property("empty", &start_controls, "visible")
+            .sync_create()
+            .invert_boolean()
+            .build();
         let tab_view = adw::TabView::new();
         tab_view.set_shortcuts(adw::TabViewShortcuts::NONE);
         tab_view.set_hexpand(true);
@@ -234,6 +239,7 @@ impl ZenWindow {
         new_tab_btn.add_controller(plus_right);
 
         zw.wire_viewport_drop(&viewport_overlay, &drop_overlay);
+        zw.apply_density();
         zw.wire_drop_fallbacks(&overlay);
         zw.wire_overlays();
         zw.wire_actions();
@@ -686,6 +692,8 @@ impl ZenWindow {
                 zw_url.url_pill.update(hovered, rel_x);
             },
             move |text, report, target| {
+                // The label from a copy just before would cover the sheet.
+                zw_paste.hud_revealer.set_reveal_child(false);
                 zw_paste
                     .paste_guard
                     .open(pane_c4.clone(), text, report, target);
@@ -768,6 +776,7 @@ impl ZenWindow {
         *self.config.borrow_mut() = config.clone();
         *self.is_dark.borrow_mut() = is_dark;
         self.tab_strip.apply_tabs_config(config.tabs.clone());
+        self.apply_density();
         for tree in self.trees.borrow().values() {
             for pane in tree.all_panes() {
                 pane.apply_config_and_theme(config.clone(), is_dark);
@@ -811,6 +820,14 @@ impl ZenWindow {
             *src_cell.borrow_mut() = None;
         });
         *self.hud_hide_source.borrow_mut() = Some(src);
+    }
+
+    fn apply_density(&self) {
+        if self.config.borrow().appearance.density == zenterm_config::Density::Compact {
+            self.window.add_css_class("zen-compact");
+        } else {
+            self.window.remove_css_class("zen-compact");
+        }
     }
 
     fn update_window_context_tint(&self, meta: &TabMeta) {
@@ -986,7 +1003,6 @@ impl ZenWindow {
             let win = self.window.clone();
             let act_name = act.strip_prefix("win.").unwrap_or(act).to_string();
             items.push(PaletteItem {
-                category: "Command",
                 prefix: '>',
                 label: label.to_string(),
                 secondary: String::new(),
@@ -1008,7 +1024,6 @@ impl ZenWindow {
                 .and_then(|p| p.current_meta().full_cwd)
                 .unwrap_or_default();
             items.push(PaletteItem {
-                category: "Tab",
                 prefix: '@',
                 label: format!("{} · Tab {}", page.title(), i + 1),
                 secondary,
@@ -1047,7 +1062,6 @@ impl ZenWindow {
             let zw = self.clone();
             let tp = target_page.clone();
             items.push(PaletteItem {
-                category: "Join",
                 prefix: '+',
                 label: format!("Join {} · Tab {}", p.title(), i + 1),
                 secondary,
@@ -1409,7 +1423,8 @@ impl ZenWindow {
             let y = ry + pad;
             let w = (rw - pad * 2.0).max(8.0);
             let h = (rh - pad * 2.0).max(8.0);
-            let r = 8.0_f64.min(w * 0.5).min(h * 0.5);
+            // Parallel to the corners of the pane around it (`--zen-r`)
+            let r = (9.0 - pad).min(w * 0.5).min(h * 0.5);
             let deg = std::f64::consts::PI / 180.0;
 
             let path = |cr: &gtk4::cairo::Context| {

@@ -4,6 +4,7 @@ mod gl_loader;
 mod history;
 mod overlays;
 mod pane;
+mod safe_triangle;
 mod session_store;
 mod settings;
 mod split_tree;

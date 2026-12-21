@@ -1,11 +1,25 @@
 :root {
+  /* Corners and gaps. A shape inside another one is parallel to it when its
+     radius is the outer radius minus the gap: 15 - 6 = 9. These are also GNOME's
+     own values for windows and menus (15) and for buttons and menu items (9).
+     Everything takes its corners from here. */
+  --zen-gap: 6px;
+  --zen-tab-height: 30px;
+  --zen-r-surface: 15px; /* floating: cards, sheets, the search box */
+  --zen-r: 9px;          /* inside those or the window: panes, tabs, buttons, rows */
+  --zen-r-small: 5px;    /* inside those: a tab's close button, keycaps, chips */
+  --zen-r-full: 999px;   /* dots and one-line labels that float over a pane */
+
   --zen-shell: #ECECEE;
   --zen-canvas: #FCFCFC;
   --zen-elevated: #FFFFFF;
   --zen-elevated-inset: #F5F5F7;
   --zen-text-1: rgba(0, 0, 0, 0.88);
-  --zen-text-2: rgba(0, 0, 0, 0.60);
-  --zen-text-3: rgba(0, 0, 0, 0.42);
+  --zen-text-2: rgba(0, 0, 0, 0.68);
+  /* Smallest step that keeps 4.5:1 contrast on every surface, selected rows included */
+  --zen-text-3: rgba(0, 0, 0, 0.56);
+  /* Dots, grips and icons; too light for text */
+  --zen-mark: rgba(0, 0, 0, 0.42);
   --zen-hairline: rgba(0, 0, 0, 0.08);
   --zen-border-strong: rgba(0, 0, 0, 0.14);
   --zen-tab-hover: rgba(0, 0, 0, 0.045);
@@ -23,6 +37,11 @@
   --card-bg-color: var(--zen-elevated);
   --accent-bg-color: var(--zen-accent);
   --accent-color: var(--zen-accent-text);
+  --sidebar-bg-color: var(--zen-shell);
+  --sidebar-backdrop-color: var(--zen-shell);
+  --sidebar-border-color: var(--zen-hairline);
+  /* Menu shortcuts and settings descriptions */
+  --dim-opacity: 66%;
 }
 
 window.zen {
@@ -35,24 +54,35 @@ window.zen.zen-ctx-container { background-color: #EDE8E2; }
 window.zen.zen-ctx-ssh { background-color: #EBE7EE; }
 window.zen.zen-ctx-root { background-color: #EFE6E9; }
 
+window.zen.zen-compact {
+  --zen-gap: 4px;
+  --zen-tab-height: 26px;
+}
+
+/* The tabs start and the window buttons end where the panes do. */
 .zen-topbar {
   min-height: 0;
-  padding: 0 6px 0 3px;
+  padding: 0 var(--zen-gap) 0 0;
+}
+
+.zen-topbar windowcontrols {
+  border-spacing: 6px;
+  margin-left: 6px;
 }
 
 .zen-topbar windowcontrols button {
   min-width: 24px;
   min-height: 24px;
   padding: 0;
-  margin: 0 2px;
+  margin: 0;
 }
 
 .zen-frame {
-  margin: 0 8px 8px 8px;
+  margin: 0 var(--zen-gap) var(--zen-gap) var(--zen-gap);
 }
 
 .zen-pane-card {
-  border-radius: 8px;
+  border-radius: var(--zen-r);
   background-color: var(--zen-canvas);
   box-shadow: none;
   transition: opacity 120ms ease-out;
@@ -64,7 +94,7 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 .zen-pane-frame {
-  border-radius: 8px;
+  border-radius: var(--zen-r);
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.09);
   transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -92,18 +122,15 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
   outline: none;
 }
 
-.zen-tab-strip {
-  min-height: 42px;
-}
-
 .zen-tab-row {
-  padding: 7px 5px;
+  padding: var(--zen-gap);
+  border-spacing: var(--zen-gap);
 }
 
 .zen-tab {
-  min-height: 28px;
-  padding: 0 4px 0 8px;
-  border-radius: 8px;
+  min-height: var(--zen-tab-height);
+  padding: 0 3px 0 10px;
+  border-radius: var(--zen-r);
   color: var(--zen-text-2);
   font-size: 12.5px;
   font-weight: 500;
@@ -121,9 +148,10 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 .zen-tab.selected {
   background-color: var(--zen-tab-active);
   color: var(--zen-text-1);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06),
-              0 1px 2px rgba(0, 0, 0, 0.08),
-              0 2px 6px rgba(0, 0, 0, 0.04);
+  /* The outline is drawn inside, like the pane's, so their edges line up. */
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08),
+              0 1px 2px -1px rgba(0, 0, 0, 0.12),
+              0 2px 6px -2px rgba(0, 0, 0, 0.08);
 }
 
 .zen-tab.backdrop.selected {
@@ -139,7 +167,7 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 
 /* The icon stays a step lighter than the title, so it doesn't draw as a heavy dark box. */
 .zen-tab-icon {
-  color: var(--zen-text-3);
+  color: var(--zen-mark);
   transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -149,7 +177,7 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 .zen-tab.backdrop.selected .zen-tab-icon {
-  color: var(--zen-text-3);
+  color: var(--zen-mark);
 }
 
 .zen-tab-branch {
@@ -165,8 +193,8 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 .zen-tab-ctx-dot {
   min-width: 6px;
   min-height: 6px;
-  border-radius: 999px;
-  background-color: var(--zen-text-3);
+  border-radius: var(--zen-r-full);
+  background-color: var(--zen-mark);
 }
 
 .zen-tab-ctx-label {
@@ -183,10 +211,10 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 .zen-tab-close {
-  min-width: 20px;
-  min-height: 20px;
+  min-width: 22px;
+  min-height: 22px;
   padding: 0;
-  border-radius: 999px;
+  border-radius: var(--zen-r-small);
   color: var(--zen-text-2);
   background: transparent;
   box-shadow: none;
@@ -199,7 +227,7 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 
 .zen-tab-rename {
   background-color: rgba(0, 0, 0, 0.04);
-  border-radius: 5px;
+  border-radius: var(--zen-r-small);
   padding: 1px 4px;
   box-shadow: inset 0 0 0 1.5px var(--zen-accent);
   color: var(--zen-text-1);
@@ -207,10 +235,10 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 
 .zen-new-tab-btn,
 .zen-menu-btn {
-  min-width: 28px;
-  min-height: 28px;
+  min-width: var(--zen-tab-height);
+  min-height: var(--zen-tab-height);
   padding: 0;
-  border-radius: 7px;
+  border-radius: var(--zen-r);
   color: var(--zen-text-2);
   background: transparent;
   box-shadow: none;
@@ -223,9 +251,9 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 .zen-status-pill {
-  min-height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
+  min-height: var(--zen-tab-height);
+  padding: 0 10px;
+  border-radius: var(--zen-r);
   font-size: 11px;
   font-weight: 600;
   color: #D70015;
@@ -233,9 +261,9 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
 }
 
 .zen-hud-pill {
-  min-height: 28px;
+  min-height: 30px;
   padding: 0 12px;
-  border-radius: 999px;
+  border-radius: var(--zen-r-full);
   font-size: 12px;
   font-weight: 600;
   font-feature-settings: "tnum";
@@ -250,13 +278,13 @@ window.zen.zen-ctx-root { background-color: #EFE6E9; }
   font-feature-settings: "tnum";
 }
 
-/* Split separators: 8px gap with subtle centered hover grip */
+/* Split separators: a gap with a subtle centered hover grip */
 paned.zen-split > separator,
 paned.zen-split.horizontal > separator:dir(ltr),
 paned.zen-split.horizontal > separator:dir(rtl),
 paned.zen-split.vertical > separator {
-  min-width: 8px;
-  min-height: 8px;
+  min-width: var(--zen-gap);
+  min-height: var(--zen-gap);
   margin: 0;
   padding: 0;
   background-color: transparent;
@@ -266,14 +294,14 @@ paned.zen-split.vertical > separator {
 }
 
 paned.zen-split.horizontal > separator:hover {
-  background-image: linear-gradient(var(--zen-text-3), var(--zen-text-3));
+  background-image: linear-gradient(var(--zen-mark), var(--zen-mark));
   background-size: 2px 32px;
   background-position: center;
   background-repeat: no-repeat;
 }
 
 paned.zen-split.vertical > separator:hover {
-  background-image: linear-gradient(var(--zen-text-3), var(--zen-text-3));
+  background-image: linear-gradient(var(--zen-mark), var(--zen-mark));
   background-size: 32px 2px;
   background-position: center;
   background-repeat: no-repeat;
@@ -281,8 +309,8 @@ paned.zen-split.vertical > separator:hover {
 
 /* Hover card popover */
 popover.zen-hover-card > contents {
-  padding: 12px;
-  border-radius: 12px;
+  padding: 6px;
+  border-radius: var(--zen-r-surface);
   background-color: var(--zen-elevated);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08),
               0 6px 16px rgba(0, 0, 0, 0.10),
@@ -312,8 +340,8 @@ popover.zen-hover-card > contents {
 }
 
 .zen-hover-pane-row {
-  padding: 3px 6px;
-  border-radius: 6px;
+  padding: 5px 8px;
+  border-radius: var(--zen-r);
   font-size: 12px;
   color: var(--zen-text-2);
 }
@@ -329,10 +357,27 @@ popover.zen-hover-card > contents {
   font-weight: 600;
 }
 
+/* The card's text lines up with the text in its pane rows. */
+popover.zen-hover-card label.zen-hover-title,
+popover.zen-hover-card label.zen-hover-mono,
+popover.zen-hover-card label.zen-hover-sub,
+popover.zen-hover-card label.zen-hover-err {
+  margin-left: 8px;
+  margin-right: 8px;
+}
+
+popover.zen-hover-card label.zen-hover-title {
+  margin-top: 4px;
+}
+
+popover.zen-hover-card label:last-child {
+  margin-bottom: 4px;
+}
+
 /* Floating pane drag handle (multi-pane tabs only) */
 .zen-pane-handle {
-  padding: 2px 6px 2px 8px;
-  border-radius: 999px;
+  padding: 3px 3px 3px 10px;
+  border-radius: var(--zen-r-full);
   background-color: var(--zen-elevated);
   color: var(--zen-text-2);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08),
@@ -341,7 +386,7 @@ popover.zen-hover-card > contents {
 
 .zen-pane-handle-grip {
   font-size: 12px;
-  color: var(--zen-text-3);
+  color: var(--zen-mark);
   margin-right: 2px;
 }
 
@@ -356,7 +401,7 @@ popover.zen-hover-card > contents {
   min-width: 20px;
   min-height: 20px;
   padding: 0;
-  border-radius: 999px;
+  border-radius: var(--zen-r-full);
   color: var(--zen-text-2);
   background: transparent;
   box-shadow: none;
@@ -373,7 +418,7 @@ popover.zen-hover-card > contents {
 }
 
 .zen-sheet {
-  border-radius: 14px;
+  border-radius: var(--zen-r-surface);
   background-color: var(--zen-elevated);
   color: var(--zen-text-1);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08),
@@ -395,11 +440,20 @@ popover.zen-hover-card > contents {
   color: var(--zen-text-1);
 }
 
+/* These entries have no box of their own, so GTK's focus rectangle would float
+   inside the sheet or pill. The caret shows the focus. */
+.zen-palette-input,
+.zen-palette-input:focus-within,
+.zen-search-entry,
+.zen-search-entry:focus-within {
+  outline: none;
+}
+
 .zen-palette-row {
-  min-height: 36px;
-  margin: 1px 6px;
-  padding: 4px 10px;
-  border-radius: 8px;
+  min-height: 26px;
+  margin: 0 6px;
+  padding: 3px 10px;
+  border-radius: var(--zen-r);
 }
 
 .zen-palette-row.hovered {
@@ -431,7 +485,7 @@ popover.zen-hover-card > contents {
 .zen-keycap {
   min-height: 20px;
   padding: 1px 6px;
-  border-radius: 5px;
+  border-radius: var(--zen-r-small);
   font-size: 11px;
   font-weight: 600;
   background-color: rgba(0, 0, 0, 0.05);
@@ -442,7 +496,7 @@ popover.zen-hover-card > contents {
 .zen-picker-pill {
   min-height: 24px;
   padding: 0 10px;
-  border-radius: 999px;
+  border-radius: var(--zen-r);
   font-size: 12px;
   font-weight: 500;
   color: var(--zen-text-2);
@@ -457,9 +511,9 @@ popover.zen-hover-card > contents {
 
 /* Per-pane search pill */
 .zen-search-pill {
-  min-height: 36px;
-  padding: 2px 6px 2px 12px;
-  border-radius: 18px;
+  min-height: 28px;
+  padding: 6px 6px 6px 12px;
+  border-radius: var(--zen-r-surface);
   background-color: var(--zen-elevated);
   color: var(--zen-text-1);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08),
@@ -478,14 +532,14 @@ popover.zen-hover-card > contents {
   background: transparent;
   border: none;
   box-shadow: none;
-  min-width: 130px;
+  min-width: 70px;
 }
 
 .zen-search-toggle {
-  min-width: 26px;
-  min-height: 26px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
-  border-radius: 999px;
+  border-radius: var(--zen-r);
   font-size: 11px;
   font-weight: 600;
   color: var(--zen-text-2);
@@ -502,7 +556,7 @@ popover.zen-hover-card > contents {
 .zen-url-pill {
   min-height: 26px;
   padding: 2px 10px;
-  border-radius: 999px;
+  border-radius: var(--zen-r-full);
   font-size: 12px;
   background-color: var(--zen-elevated);
   color: var(--zen-text-1);
@@ -512,9 +566,13 @@ popover.zen-hover-card > contents {
 }
 
 /* Safe Paste Guard */
+.zen-sheet checkbutton {
+  margin-left: -3px; /* its own padding */
+}
+
 .zen-paste-preview {
   background-color: var(--zen-elevated-inset);
-  border-radius: 8px;
+  border-radius: var(--zen-r);
   padding: 8px 10px;
   font-family: monospace;
   font-size: 12px;
@@ -523,7 +581,7 @@ popover.zen-hover-card > contents {
 
 .zen-chip-error {
   padding: 2px 6px;
-  border-radius: 6px;
+  border-radius: var(--zen-r-small);
   font-size: 11px;
   font-weight: 600;
   color: #D70015;
@@ -532,7 +590,7 @@ popover.zen-hover-card > contents {
 
 .zen-chip-warn {
   padding: 2px 6px;
-  border-radius: 6px;
+  border-radius: var(--zen-r-small);
   font-size: 11px;
   font-weight: 600;
   color: #A05A00;
@@ -550,10 +608,25 @@ popover.zen-hover-card > contents {
 
 .zen-history-ok {
   font-size: 9px;
-  color: var(--zen-text-3);
+  color: var(--zen-mark);
 }
 
 .zen-history-err {
   font-size: 9px;
   color: #D70015;
+}
+
+/* Settings: the lists get the corners of the preview above them. */
+list.boxed-list {
+  border-radius: var(--zen-r);
+}
+
+list.boxed-list > row:first-child {
+  border-top-left-radius: var(--zen-r);
+  border-top-right-radius: var(--zen-r);
+}
+
+list.boxed-list > row:last-child {
+  border-bottom-left-radius: var(--zen-r);
+  border-bottom-right-radius: var(--zen-r);
 }

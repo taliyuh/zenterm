@@ -1,5 +1,6 @@
 use crate::drag::{self, DragPayload};
 use crate::pane::TabMeta;
+use crate::safe_triangle::HoverCards;
 use crate::split_tree::{LayoutRect, ZenSplitTree};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -240,6 +241,7 @@ impl TabPillWidgets {
                     row.add_css_class("active");
                 }
                 let icon_l = gtk4::Label::new(Some(&ps.icon));
+                icon_l.set_width_request(16);
                 let title_l = gtk4::Label::new(Some(&ps.title));
                 title_l.set_hexpand(true);
                 title_l.set_xalign(0.0);
@@ -305,6 +307,27 @@ impl TabPillWidgets {
     }
 }
 
+/// Opens the hover card of `tab` after `delay`, but not while the pointer is
+/// only crossing the tab on its way to the card of another one.
+fn open_card_after(
+    delay: Duration,
+    tab: glib::WeakRef<gtk4::Widget>,
+    card: glib::WeakRef<gtk4::Popover>,
+    timer: Rc<RefCell<Option<glib::SourceId>>>,
+    cards: HoverCards,
+) {
+    let timer_c = Rc::clone(&timer);
+    let src = glib::timeout_add_local_once(delay, move || {
+        *timer_c.borrow_mut() = None;
+        if cards.pointer_on_the_way() {
+            open_card_after(Duration::from_millis(100), tab, card, timer_c, cards);
+        } else if let (Some(tab), Some(card)) = (tab.upgrade(), card.upgrade()) {
+            cards.open(&tab, &card);
+        }
+    });
+    *timer.borrow_mut() = Some(src);
+}
+
 #[derive(Clone)]
 pub struct ZenTabStrip {
     pub container: gtk4::Overlay,
@@ -316,6 +339,7 @@ pub struct ZenTabStrip {
     tab_view: adw::TabView,
     pills: Rc<RefCell<Vec<TabPillWidgets>>>,
     states: Rc<RefCell<HashMap<usize, TabVisualState>>>,
+    hover_cards: HoverCards,
     multi_selected: Rc<RefCell<HashSet<usize>>>,
     tabs_cfg: Rc<RefCell<TabsConfig>>,
     frozen_width: Rc<RefCell<Option<i32>>>,
@@ -332,10 +356,9 @@ pub struct ZenTabStrip {
 const AUTOSCROLL_EDGE: f64 = 28.0;
 /// How far (px) the strip scrolls per 16 ms tick while autoscrolling.
 const AUTOSCROLL_STEP: f64 = 9.0;
-/// Padding around `row_box` inside the clipping `ScrolledWindow` viewport
-/// so `.zen-tab.selected`'s outer box-shadow renders unclipped.
-const TAB_SHADOW_PAD_X: i32 = 5;
-const TAB_SHADOW_PAD_Y: i32 = 7;
+/// Space between and around the tabs (`--zen-gap` in style.css). It is inside
+/// the clipping `ScrolledWindow`, so the selected tab's shadow is not cut off.
+const TAB_GAP: i32 = 6;
 
 /// Whether any non-selected tab still has a command whose spinner should
 /// animate (started, and not yet "quiet"). With `draw`, also redraws those.
@@ -417,11 +440,10 @@ impl ZenTabStrip {
         scroller.set_vexpand(false);
         scroller.set_hexpand(false);
         scroller.set_valign(gtk4::Align::Center);
-        scroller.set_min_content_height(28 + TAB_SHADOW_PAD_Y * 2);
         scroller.set_propagate_natural_width(true);
         scroller.set_focusable(false);
 
-        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         row_box.add_css_class("zen-tab-row");
         row_box.set_valign(gtk4::Align::Center);
         scroller.set_child(Some(&row_box));
@@ -440,7 +462,7 @@ impl ZenTabStrip {
             };
             cr.set_source_rgba(0.04, 0.52, 1.0, 0.95);
             let bar_x = (x - 1.0).max(0.0);
-            let pad_y = TAB_SHADOW_PAD_Y as f64 + 2.0;
+            let pad_y = TAB_GAP as f64 + 2.0;
             let bar_h = (h as f64 - pad_y * 2.0).max(4.0);
             cr.rectangle(bar_x, pad_y, 2.5, bar_h);
             let _ = cr.fill();
@@ -457,6 +479,7 @@ impl ZenTabStrip {
             tab_view,
             pills: Rc::new(RefCell::new(Vec::new())),
             states: Rc::new(RefCell::new(HashMap::new())),
+            hover_cards: HoverCards::default(),
             multi_selected: Rc::new(RefCell::new(HashSet::new())),
             tabs_cfg: Rc::new(RefCell::new(TabsConfig::default())),
             frozen_width: Rc::new(RefCell::new(None)),
@@ -592,7 +615,7 @@ impl ZenTabStrip {
                 .filter(|&w| w > 300)
                 .map(|w| (w - 260).max(min_w))
                 .unwrap_or(600);
-            let gap_total = (n - 1) * 4 + TAB_SHADOW_PAD_X * 2;
+            let gap_total = (n + 1) * TAB_GAP;
             ((avail - gap_total) / n).clamp(min_w, max_w)
         };
 
@@ -1074,7 +1097,7 @@ impl ZenTabStrip {
                 };
             };
             let hadj = strip.scroller.hadjustment();
-            let pad_x = TAB_SHADOW_PAD_X as f64;
+            let pad_x = TAB_GAP as f64;
             let (left, right) = (
                 (b.x() as f64 - pad_x).max(0.0),
                 b.x() as f64 + b.width() as f64 + pad_x,
@@ -1350,38 +1373,15 @@ impl ZenTabStrip {
         hover_popover.set_child(Some(&hover_body));
 
         let hovered = Rc::new(RefCell::new(false));
-        let card_hovered = Rc::new(Cell::new(false));
         let hover_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-
-        let card_motion = gtk4::EventControllerMotion::new();
-        let ch_ent = Rc::clone(&card_hovered);
-        card_motion.connect_enter(move |_, _, _| {
-            ch_ent.set(true);
-        });
-        let ch_lv = Rc::clone(&card_hovered);
-        let hovered_card_lv = Rc::clone(&hovered);
-        let pop_card_lv = hover_popover.downgrade();
-        card_motion.connect_leave(move |_| {
-            ch_lv.set(false);
-            let ch_chk = Rc::clone(&ch_lv);
-            let h_chk = Rc::clone(&hovered_card_lv);
-            let pw_chk = pop_card_lv.clone();
-            glib::timeout_add_local_once(Duration::from_millis(80), move || {
-                if !ch_chk.get() && !*h_chk.borrow() {
-                    if let Some(p) = pw_chk.upgrade() {
-                        p.popdown();
-                    }
-                }
-            });
-        });
-        hover_body.add_controller(card_motion);
 
         let motion = gtk4::EventControllerMotion::new();
         let hovered_ent = Rc::clone(&hovered);
         let stack_weak = status_stack.downgrade();
         let pop_weak = hover_popover.downgrade();
         let timer_ent = Rc::clone(&hover_timer);
-        motion.connect_enter(move |_, _, _| {
+        let cards = self.hover_cards.clone();
+        motion.connect_enter(move |ctrl, _, _| {
             *hovered_ent.borrow_mut() = true;
             if let Some(st) = stack_weak.upgrade() {
                 st.set_visible_child_name("close");
@@ -1389,39 +1389,27 @@ impl ZenTabStrip {
             if let Some(old) = timer_ent.borrow_mut().take() {
                 old.remove();
             }
-            let pw2 = pop_weak.clone();
-            let tc = Rc::clone(&timer_ent);
-            let src = glib::timeout_add_local_once(Duration::from_millis(500), move || {
-                *tc.borrow_mut() = None;
-                if let Some(p) = pw2.upgrade() {
-                    p.popup();
-                }
-            });
-            *timer_ent.borrow_mut() = Some(src);
+            if let Some(tab) = ctrl.widget() {
+                open_card_after(
+                    Duration::from_millis(500),
+                    tab.downgrade(),
+                    pop_weak.clone(),
+                    Rc::clone(&timer_ent),
+                    cards.clone(),
+                );
+            }
         });
 
         let hovered_lv = Rc::clone(&hovered);
-        let ch_btn_lv = Rc::clone(&card_hovered);
         let stack_weak = status_stack.downgrade();
         let tv_weak = self.tab_view.downgrade();
         let page_weak = page.downgrade();
-        let pop_weak = hover_popover.downgrade();
         let timer_lv = Rc::clone(&hover_timer);
         motion.connect_leave(move |_| {
             *hovered_lv.borrow_mut() = false;
             if let Some(old) = timer_lv.borrow_mut().take() {
                 old.remove();
             }
-            let ch_chk = Rc::clone(&ch_btn_lv);
-            let h_chk = Rc::clone(&hovered_lv);
-            let pw_chk = pop_weak.clone();
-            glib::timeout_add_local_once(Duration::from_millis(80), move || {
-                if !ch_chk.get() && !*h_chk.borrow() {
-                    if let Some(p) = pw_chk.upgrade() {
-                        p.popdown();
-                    }
-                }
-            });
             if let (Some(st), Some(tv), Some(pg)) =
                 (stack_weak.upgrade(), tv_weak.upgrade(), page_weak.upgrade())
             {
@@ -1556,7 +1544,9 @@ impl ZenTabStrip {
         let pg_rc = page.clone();
         let btn_rc = button.downgrade();
         let pop_rc = hover_popover.downgrade();
-        right_click.connect_pressed(move |_, _, x, y| {
+        right_click.connect_pressed(move |gesture, _, x, y| {
+            // Otherwise the title bar opens the window menu as well.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
             if let Some(p) = pop_rc.upgrade() {
                 p.popdown();
             }
@@ -1617,14 +1607,7 @@ impl ZenTabStrip {
             sec_tab.append(Some("Close Tab"), Some("tab.close"));
             menu.append_section(None, &sec_tab);
 
-            let pop = gtk4::PopoverMenu::from_model(Some(&menu));
-            pop.set_parent(&btn);
-            pop.set_has_arrow(false);
-            pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            pop.connect_closed(|p| {
-                p.unparent();
-            });
-            pop.popup();
+            crate::overlays::show_context_menu(&btn, &menu, x, y);
         });
         button.add_controller(right_click);
 

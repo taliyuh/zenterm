@@ -4,7 +4,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -15,13 +15,122 @@ thread_local! {
     static SEARCH_DEBOUNCE: std::cell::Cell<Option<glib::SourceId>> = const { std::cell::Cell::new(None) };
 }
 
+/// Opens a right-click menu at `x`, `y` in `parent`.
+pub fn show_context_menu(
+    parent: &impl IsA<gtk4::Widget>,
+    menu: &gtk4::gio::Menu,
+    x: f64,
+    y: f64,
+) {
+    let pop = gtk4::PopoverMenu::from_model_full(menu, gtk4::PopoverMenuFlags::NESTED);
+    pop.set_parent(parent);
+    pop.set_has_arrow(false);
+    pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    // Items such as "Close Pane" destroy the menu's parent, which must not still
+    // hold the menu then.
+    let pop_w = pop.downgrade();
+    let on_destroy = Rc::new(Cell::new(Some(parent.as_ref().connect_destroy(move |_| {
+        if let Some(pop) = pop_w.upgrade() {
+            pop.unparent();
+        }
+    }))));
+    pop.connect_closed(move |p| {
+        // An item in a submenu runs its action only after the menu has closed.
+        let (pop, on_destroy) = (p.clone(), Rc::clone(&on_destroy));
+        glib::idle_add_local_once(move || {
+            if let (Some(parent), Some(id)) = (pop.parent(), on_destroy.take()) {
+                parent.disconnect(id);
+                pop.unparent();
+            }
+        });
+    });
+    crate::safe_triangle::guard_submenus(&pop);
+    // GTK adds the lines between sections from an idle callback and does not
+    // make room for them in a menu that is already open, which would hide the
+    // last item. Open the menu after that callback.
+    glib::idle_add_local_once(move || {
+        if pop.parent().is_some_and(|p| p.is_mapped()) {
+            pop.popup();
+        } else {
+            pop.unparent();
+        }
+    });
+}
+
+/// Marks row `sel` of an overlay's list as selected and scrolls it into view.
+fn select_row(list: &gtk4::Box, sel: usize) {
+    let mut child = list.first_child();
+    let mut i = 0;
+    while let Some(row) = child {
+        if i == sel {
+            row.add_css_class("selected");
+            if let (Some(scroller), Some(bounds)) = (scroller_of(list), row.compute_bounds(list)) {
+                let top = bounds.y() as f64;
+                let below = (list.margin_top() + list.margin_bottom()) as f64;
+                scroller
+                    .vadjustment()
+                    .clamp_page(top, top + bounds.height() as f64 + below);
+            }
+        } else {
+            row.remove_css_class("selected");
+        }
+        child = row.next_sibling();
+        i += 1;
+    }
+}
+
+fn scroller_of(list: &gtk4::Box) -> Option<gtk4::ScrolledWindow> {
+    list.ancestor(gtk4::ScrolledWindow::static_type())
+        .and_downcast()
+}
+
+/// Empties an overlay's list before it is filled again from the top.
+fn clear_rows(list: &gtk4::Box) {
+    while let Some(row) = list.first_child() {
+        list.remove(&row);
+    }
+    if let Some(scroller) = scroller_of(list) {
+        scroller.vadjustment().set_value(0.0);
+    }
+}
+
+/// Pointer position before the first motion event of an open list.
+const POINTER_UNKNOWN: (f64, f64) = (-1.0, -1.0);
+
+/// Whether the pointer really moved over a list row, from a motion event at
+/// `x`, `y` in the row. GTK also sends one when a row appears or scrolls under
+/// a resting pointer; those must not change the selection.
+fn pointer_moved(
+    last: &RefCell<(f64, f64)>,
+    ctrl: &gtk4::EventControllerMotion,
+    sheet: &gtk4::Box,
+    x: f64,
+    y: f64,
+) -> bool {
+    // Rows move when the list scrolls, so compare positions in the sheet.
+    let point = gtk4::graphene::Point::new(x as f32, y as f32);
+    let Some(p) = ctrl.widget().and_then(|w| w.compute_point(sheet, &point)) else {
+        return false;
+    };
+    let now = (p.x() as f64, p.y() as f64);
+    let prev = *last.borrow();
+    if prev == POINTER_UNKNOWN {
+        *last.borrow_mut() = now;
+        return false;
+    }
+    let moved = (prev.0 - now.0).abs() > 1.0 || (prev.1 - now.1).abs() > 1.0;
+    if moved {
+        *last.borrow_mut() = now;
+    }
+    moved
+}
+
 // ============================================================================
 // Command Palette (Ctrl+Shift+P)
 // ============================================================================
 
 #[derive(Clone)]
 pub struct PaletteItem {
-    pub category: &'static str,
     pub prefix: char,
     pub label: String,
     pub secondary: String,
@@ -83,12 +192,12 @@ impl CommandPalette {
 
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        scroller.set_max_content_height(336);
+        scroller.set_max_content_height(352); // Ten whole rows
         scroller.set_propagate_natural_height(true);
 
         let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        list_box.set_margin_top(4);
-        list_box.set_margin_bottom(4);
+        list_box.set_margin_top(6);
+        list_box.set_margin_bottom(6);
         scroller.set_child(Some(&list_box));
 
         let footer = gtk4::Label::new(Some("↑↓ navigate  ·  ↵ run  ·  esc close"));
@@ -116,7 +225,7 @@ impl CommandPalette {
             items: Rc::new(RefCell::new(Vec::new())),
             filtered: Rc::new(RefCell::new(Vec::new())),
             selected_idx: Rc::new(RefCell::new(0)),
-            last_pointer: Rc::new(RefCell::new((-1.0, -1.0))),
+            last_pointer: Rc::new(RefCell::new(POINTER_UNKNOWN)),
             on_close: Rc::new(RefCell::new(None)),
         };
 
@@ -131,6 +240,7 @@ impl CommandPalette {
     pub fn open(&self, items: Vec<PaletteItem>, window_width: i32) {
         let w = ((window_width as f64) * 0.6).clamp(480.0, 680.0).round() as i32;
         self.sheet.set_size_request(w, -1);
+        *self.last_pointer.borrow_mut() = POINTER_UNKNOWN;
         *self.items.borrow_mut() = items;
         *self.selected_idx.borrow_mut() = 0;
         self.entry.set_text("");
@@ -283,9 +393,7 @@ impl CommandPalette {
     }
 
     fn rebuild_rows(&self) {
-        while let Some(c) = self.list_box.first_child() {
-            self.list_box.remove(&c);
-        }
+        clear_rows(&self.list_box);
 
         let filtered = self.filtered.borrow();
         let sel = (*self.selected_idx.borrow()).min(filtered.len().saturating_sub(1));
@@ -298,11 +406,6 @@ impl CommandPalette {
                 row.add_css_class("selected");
             }
 
-            let cat_lbl = gtk4::Label::new(Some(item.category));
-            cat_lbl.add_css_class("zen-palette-sub");
-            cat_lbl.set_width_request(76);
-            cat_lbl.set_xalign(0.0);
-
             let title_lbl = gtk4::Label::new(None);
             title_lbl.add_css_class("zen-palette-title");
             title_lbl.set_xalign(0.0);
@@ -310,7 +413,6 @@ impl CommandPalette {
             title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             title_lbl.set_markup(&highlight_markup(&item.label, match_idxs));
 
-            row.append(&cat_lbl);
             row.append(&title_lbl);
 
             if !item.secondary.is_empty() {
@@ -323,16 +425,15 @@ impl CommandPalette {
             if !item.shortcut.is_empty() {
                 let cap = gtk4::Label::new(Some(item.shortcut));
                 cap.add_css_class("zen-keycap");
+                cap.set_valign(gtk4::Align::Center);
                 row.append(&cap);
             }
 
             // Mouse hover selects only on actual pointer movement
             let motion = gtk4::EventControllerMotion::new();
             let pal = self.clone();
-            motion.connect_motion(move |_, x, y| {
-                let prev = *pal.last_pointer.borrow();
-                if (prev.0 - x).abs() > 1.0 || (prev.1 - y).abs() > 1.0 {
-                    *pal.last_pointer.borrow_mut() = (x, y);
+            motion.connect_motion(move |ctrl, x, y| {
+                if pointer_moved(&pal.last_pointer, ctrl, &pal.sheet, x, y) {
                     *pal.selected_idx.borrow_mut() = idx;
                     pal.update_selection_classes();
                 }
@@ -352,18 +453,7 @@ impl CommandPalette {
     }
 
     fn update_selection_classes(&self) {
-        let sel = *self.selected_idx.borrow();
-        let mut child = self.list_box.first_child();
-        let mut i = 0;
-        while let Some(w) = child {
-            if i == sel {
-                w.add_css_class("selected");
-            } else {
-                w.remove_css_class("selected");
-            }
-            child = w.next_sibling();
-            i += 1;
-        }
+        select_row(&self.list_box, *self.selected_idx.borrow());
     }
 }
 
@@ -442,7 +532,7 @@ impl DockerPicker {
 
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        scroller.set_max_content_height(340);
+        scroller.set_max_content_height(324); // Eight whole rows
         scroller.set_propagate_natural_height(true);
 
         let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -549,9 +639,7 @@ impl DockerPicker {
     }
 
     fn show_loading_placeholder(&self) {
-        while let Some(c) = self.list_box.first_child() {
-            self.list_box.remove(&c);
-        }
+        clear_rows(&self.list_box);
         let lbl = gtk4::Label::new(Some("Scanning Docker / Podman containers…"));
         lbl.add_css_class("zen-palette-sub");
         lbl.set_margin_top(16);
@@ -687,9 +775,7 @@ impl DockerPicker {
     }
 
     fn rebuild_rows(&self) {
-        while let Some(c) = self.list_box.first_child() {
-            self.list_box.remove(&c);
-        }
+        clear_rows(&self.list_box);
 
         if let Some(err) = self.error_msg.borrow().as_ref() {
             let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -757,6 +843,7 @@ impl DockerPicker {
 
             let eng_lbl = gtk4::Label::new(Some(c.engine.cli_name()));
             eng_lbl.add_css_class("zen-keycap");
+            eng_lbl.set_valign(gtk4::Align::Center);
 
             row.append(&dot);
             row.append(&text_col);
@@ -779,18 +866,7 @@ impl DockerPicker {
     }
 
     fn update_selection(&self) {
-        let sel = *self.selected_idx.borrow();
-        let mut child = self.list_box.first_child();
-        let mut i = 0;
-        while let Some(w) = child {
-            if i == sel {
-                w.add_css_class("selected");
-            } else {
-                w.remove_css_class("selected");
-            }
-            child = w.next_sibling();
-            i += 1;
-        }
+        select_row(&self.list_box, *self.selected_idx.borrow());
     }
 }
 
@@ -815,6 +891,7 @@ pub struct SearchPill {
     regex_mode: Rc<RefCell<bool>>,
     whole_word: Rc<RefCell<bool>>,
     target_pane: Rc<RefCell<Option<ZenPane>>>,
+    target_watch: Rc<RefCell<Vec<glib::SignalHandlerId>>>,
     match_count: Rc<RefCell<usize>>,
     current_idx: Rc<RefCell<usize>>,
     on_close: Rc<RefCell<Option<Box<dyn Fn()>>>>,
@@ -826,8 +903,6 @@ impl SearchPill {
         container.add_css_class("zen-search-pill");
         container.set_halign(gtk4::Align::End);
         container.set_valign(gtk4::Align::Start);
-        container.set_margin_top(44);
-        container.set_margin_end(20);
         container.set_visible(false);
 
         let icon = gtk4::Image::from_icon_name("system-search-symbolic");
@@ -837,6 +912,9 @@ impl SearchPill {
         entry.add_css_class("zen-search-entry");
         entry.set_has_frame(false);
         entry.set_placeholder_text(Some("Find in terminal…"));
+        entry.set_hexpand(true);
+        entry.set_width_chars(6);
+        entry.set_max_width_chars(18);
 
         let counter_lbl = gtk4::Label::new(Some("0/0"));
         counter_lbl.add_css_class("zen-counter");
@@ -892,13 +970,81 @@ impl SearchPill {
             regex_mode: Rc::new(RefCell::new(false)),
             whole_word: Rc::new(RefCell::new(false)),
             target_pane: Rc::new(RefCell::new(None)),
+            target_watch: Rc::new(RefCell::new(Vec::new())),
             match_count: Rc::new(RefCell::new(0)),
             current_idx: Rc::new(RefCell::new(0)),
             on_close: Rc::new(RefCell::new(None)),
         };
 
+        sp.place_over_target(overlay);
         sp.wire_events(prev_btn, next_btn, close_btn);
         sp
+    }
+
+    /// Puts the pill in the top right corner of the pane it searches. In a pane
+    /// too narrow for it, it shrinks, then reaches out to the left.
+    fn place_over_target(&self, overlay: &gtk4::Overlay) {
+        const MARGIN: i32 = 6;
+        let container = self.container.downgrade();
+        let target = Rc::downgrade(&self.target_pane);
+        overlay.connect_get_child_position(move |overlay, child| {
+            let container = container.upgrade()?;
+            if child != container.upcast_ref::<gtk4::Widget>() {
+                return None;
+            }
+            let target = target.upgrade()?;
+            let pane = target.borrow().as_ref()?.root.compute_bounds(overlay)?;
+            let (min, natural) = container.preferred_size();
+            let width = natural
+                .width()
+                .min(pane.width() as i32 - 2 * MARGIN)
+                .max(min.width());
+            let right = (pane.x() + pane.width()) as i32 - MARGIN;
+            Some(gtk4::gdk::Rectangle::new(
+                (right - width).max(MARGIN),
+                pane.y() as i32 + MARGIN,
+                width,
+                natural.height(),
+            ))
+        });
+    }
+
+    /// Follows the searched pane: moves the pill when the pane is resized and
+    /// closes the search when the pane is no longer shown in this window.
+    fn watch_target(&self, pane: &ZenPane) {
+        let container = self.container.downgrade();
+        let resized = pane.gl_area.connect_resize(move |_, _, _| {
+            if let Some(overlay) = container.upgrade().and_then(|c| c.parent()) {
+                overlay.queue_allocate();
+            }
+        });
+        let sp = self.clone();
+        let unmapped = pane.gl_area.connect_unmap(move |area| {
+            // Rearranging panes also unmaps them, but only for a moment.
+            let sp = sp.clone();
+            let area = area.clone();
+            glib::idle_add_local_once(move || {
+                let still_target = sp
+                    .target_pane
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.gl_area == area);
+                if still_target && (!area.is_mapped() || area.root() != sp.container.root()) {
+                    sp.close();
+                }
+            });
+        });
+        self.target_watch.borrow_mut().extend([resized, unmapped]);
+    }
+
+    fn release_target(&self) {
+        let Some(pane) = self.target_pane.take() else {
+            return;
+        };
+        for id in self.target_watch.take() {
+            pane.gl_area.disconnect(id);
+        }
+        pane.set_search_highlights(Vec::new(), None);
     }
 
     pub fn set_on_close<F: Fn() + 'static>(&self, cb: F) {
@@ -906,7 +1052,12 @@ impl SearchPill {
     }
 
     pub fn open_for_pane(&self, pane: ZenPane) {
+        self.release_target();
         *self.target_pane.borrow_mut() = Some(pane.clone());
+        self.watch_target(&pane);
+        if let Some(overlay) = self.container.parent() {
+            overlay.queue_allocate();
+        }
         if !self.container.is_visible() {
             if let Some(sel) = pane.selected_text() {
                 let first_line = sel.lines().next().unwrap_or("").trim();
@@ -927,9 +1078,7 @@ impl SearchPill {
         }
         self.container.set_visible(false);
         self.container.remove_css_class("no-results");
-        if let Some(p) = self.target_pane.borrow().as_ref() {
-            p.set_search_highlights(Vec::new(), None);
-        }
+        self.release_target();
         if let Some(cb) = &*self.on_close.borrow() {
             cb();
         }
@@ -1105,8 +1254,8 @@ impl PasteGuardSheet {
         sheet.set_margin_end(16);
 
         let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        inner.set_margin_top(14);
-        inner.set_margin_bottom(14);
+        inner.set_margin_top(16);
+        inner.set_margin_bottom(16);
         inner.set_margin_start(16);
         inner.set_margin_end(16);
 
@@ -1140,7 +1289,7 @@ impl PasteGuardSheet {
         options_box.append(&chk_join_lines);
         options_box.append(&chk_strip_nl);
 
-        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         btn_row.set_halign(gtk4::Align::End);
         let cancel_btn = gtk4::Button::with_label("Cancel");
         let paste_raw_btn = gtk4::Button::with_label("Paste Anyway");
@@ -1287,6 +1436,7 @@ impl PasteGuardSheet {
             return;
         }
         self.scrim.set_visible(false);
+        *self.target_pane.borrow_mut() = None;
         if let Some(cb) = &*self.on_close.borrow() {
             cb();
         }
@@ -1528,12 +1678,12 @@ impl HistoryOverlay {
 
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        scroller.set_max_content_height(360);
+        scroller.set_max_content_height(352); // Ten whole rows
         scroller.set_propagate_natural_height(true);
 
         let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        list_box.set_margin_top(4);
-        list_box.set_margin_bottom(4);
+        list_box.set_margin_top(6);
+        list_box.set_margin_bottom(6);
         scroller.set_child(Some(&list_box));
 
         let footer = gtk4::Label::new(Some(
@@ -1565,7 +1715,7 @@ impl HistoryOverlay {
             cwd_only: Rc::new(RefCell::new(false)),
             hits: Rc::new(RefCell::new(Vec::new())),
             selected_idx: Rc::new(RefCell::new(0)),
-            last_pointer: Rc::new(RefCell::new((-1.0, -1.0))),
+            last_pointer: Rc::new(RefCell::new(POINTER_UNKNOWN)),
             on_close: Rc::new(RefCell::new(None)),
         };
 
@@ -1584,6 +1734,7 @@ impl HistoryOverlay {
     pub fn open(&self, history: SharedHistory, pane: ZenPane, window_width: i32) {
         let w = ((window_width as f64) * 0.66).clamp(520.0, 760.0).round() as i32;
         self.sheet.set_size_request(w, -1);
+        *self.last_pointer.borrow_mut() = POINTER_UNKNOWN;
         *self.history.borrow_mut() = Some(history);
         *self.target_pane.borrow_mut() = Some(pane);
         *self.selected_idx.borrow_mut() = 0;
@@ -1745,9 +1896,7 @@ impl HistoryOverlay {
     }
 
     fn rebuild_rows(&self) {
-        while let Some(c) = self.list_box.first_child() {
-            self.list_box.remove(&c);
-        }
+        clear_rows(&self.list_box);
 
         let hits = self.hits.borrow();
         if hits.is_empty() {
@@ -1813,10 +1962,8 @@ impl HistoryOverlay {
 
             let motion = gtk4::EventControllerMotion::new();
             let h = self.clone();
-            motion.connect_motion(move |_, x, y| {
-                let prev = *h.last_pointer.borrow();
-                if (prev.0 - x).abs() > 1.0 || (prev.1 - y).abs() > 1.0 {
-                    *h.last_pointer.borrow_mut() = (x, y);
+            motion.connect_motion(move |ctrl, x, y| {
+                if pointer_moved(&h.last_pointer, ctrl, &h.sheet, x, y) {
                     *h.selected_idx.borrow_mut() = idx;
                     h.update_selection_classes();
                 }
@@ -1839,17 +1986,6 @@ impl HistoryOverlay {
     }
 
     fn update_selection_classes(&self) {
-        let sel = *self.selected_idx.borrow();
-        let mut child = self.list_box.first_child();
-        let mut i = 0;
-        while let Some(w) = child {
-            if i == sel {
-                w.add_css_class("selected");
-            } else {
-                w.remove_css_class("selected");
-            }
-            child = w.next_sibling();
-            i += 1;
-        }
+        select_row(&self.list_box, *self.selected_idx.borrow());
     }
 }
