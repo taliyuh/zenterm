@@ -779,6 +779,14 @@ impl ZenWindow {
         }
     }
 
+    /// Ends every pane of a window that is closing.
+    pub fn shutdown(&self) {
+        let trees: Vec<ZenSplitTree> = self.trees.borrow_mut().drain().map(|(_, t)| t).collect();
+        for tree in trees {
+            tree.shutdown();
+        }
+    }
+
     pub fn set_config_error_pill(&self, msg: Option<String>) {
         if let Some(err) = msg {
             self.status_pill.set_label(&err);
@@ -1321,8 +1329,11 @@ impl ZenWindow {
         let zw = self.clone();
         self.tab_view.connect_close_page(move |tv, page| {
             let key = page.child().as_ptr() as usize;
-            zw.trees.borrow_mut().remove(&key);
+            let tree = zw.trees.borrow_mut().remove(&key);
             tv.close_page_finish(page, true);
+            if let Some(tree) = tree {
+                tree.shutdown();
+            }
             if tv.n_pages() == 0 {
                 zw.window.close();
             }

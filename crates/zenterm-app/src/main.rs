@@ -8,6 +8,7 @@ mod session_store;
 mod settings;
 mod split_tree;
 mod tab_strip;
+mod term_area;
 mod window;
 
 fn main() -> gtk4::glib::ExitCode {

@@ -1,6 +1,7 @@
 use crate::drag;
 use crate::gl_loader::create_glow_context;
 use crate::history::{first_word_suffix, SharedHistory};
+use crate::term_area::TermArea;
 use glow::HasContext;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -57,7 +58,7 @@ fn drag_thumbnail(card: &gtk4::Box) -> Option<gtk4::gdk::Paintable> {
 
 struct WeakPaneEntry {
     state: Weak<RefCell<PaneState>>,
-    gl_area: glib::WeakRef<gtk4::GLArea>,
+    gl_area: glib::WeakRef<TermArea>,
     frame: glib::WeakRef<gtk4::Box>,
 }
 
@@ -258,12 +259,37 @@ struct PaneState {
 /// with a slightly unsteady hand doesn't select a character.
 const DRAG_SELECT_THRESHOLD: f64 = 4.0;
 
+/// A pane reference for signal handlers and timers that the pane's own widgets
+/// keep alive: a strong one there would never let a closed pane be freed.
+#[derive(Clone)]
+struct WeakPane {
+    root: glib::WeakRef<gtk4::Overlay>,
+    card: glib::WeakRef<gtk4::Box>,
+    gl_area: glib::WeakRef<TermArea>,
+    frame: glib::WeakRef<gtk4::Box>,
+    scrollbar: glib::WeakRef<gtk4::DrawingArea>,
+    state: Weak<RefCell<PaneState>>,
+}
+
+impl WeakPane {
+    fn upgrade(&self) -> Option<ZenPane> {
+        Some(ZenPane {
+            root: self.root.upgrade()?,
+            card: self.card.upgrade()?,
+            gl_area: self.gl_area.upgrade()?,
+            frame: self.frame.upgrade()?,
+            scrollbar: self.scrollbar.upgrade()?,
+            state: self.state.upgrade()?,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ZenPane {
     pub root: gtk4::Overlay,
     #[allow(dead_code)]
     pub card: gtk4::Box,
-    pub gl_area: gtk4::GLArea,
+    pub gl_area: TermArea,
     pub frame: gtk4::Box,
     pub scrollbar: gtk4::DrawingArea,
     state: Rc<RefCell<PaneState>>,
@@ -308,7 +334,7 @@ impl ZenPane {
         card.set_hexpand(true);
         card.set_vexpand(true);
 
-        let gl_area = gtk4::GLArea::new();
+        let gl_area = TermArea::default();
         gl_area.set_hexpand(true);
         gl_area.set_vexpand(true);
         gl_area.set_focusable(true);
@@ -476,6 +502,69 @@ impl ZenPane {
         pane.setup_timers(pane_id);
 
         Ok(pane)
+    }
+
+    fn downgrade(&self) -> WeakPane {
+        WeakPane {
+            root: self.root.downgrade(),
+            card: self.card.downgrade(),
+            gl_area: self.gl_area.downgrade(),
+            frame: self.frame.downgrade(),
+            scrollbar: self.scrollbar.downgrade(),
+            state: Rc::downgrade(&self.state),
+        }
+    }
+
+    /// Ends a pane that is being closed for good (not moved): hangs up its
+    /// shell, frees the scrollback and drops the callbacks that keep the pane
+    /// alive. GTK can hold on to a closed window's last widgets, so this doesn't
+    /// wait for the pane itself to be dropped.
+    pub fn shutdown(&self) {
+        let (callbacks, handle, timers) = {
+            let mut st = self.state.borrow_mut();
+            st.pty.close();
+            {
+                let mut term = st.terminal.lock_ui();
+                term.session = TerminalSession::new(2, 2, 0, st.config.security.clone(), st.config.paste.clone());
+                term.pending_events = Vec::new();
+            }
+            st.cached_snapshot = RenderSnapshot::default();
+            st.snapshot_valid = false;
+            (
+                (
+                    st.on_meta_changed.take(),
+                    st.on_hud.take(),
+                    st.on_close_requested.take(),
+                    st.on_focus_requested.take(),
+                    st.on_hover_link.take(),
+                    st.on_paste_guard.take(),
+                    st.on_history_requested.take(),
+                    (
+                        st.on_begin_pane_drag.take(),
+                        st.on_tear_out_pane.take(),
+                        st.on_pop_out_to_tab.take(),
+                        st.on_toggle_zoom.take(),
+                        st.on_user_input.take(),
+                    ),
+                ),
+                st.handle_widgets.take(),
+                [
+                    st.bell_source.take(),
+                    st.scrollbar_hide_source.take(),
+                    st.drag_autoscroll.take(),
+                ],
+            )
+        };
+        for src in timers.into_iter().flatten() {
+            src.remove();
+        }
+        // Dropped outside the borrow: these hold other panes and widgets.
+        drop(callbacks);
+        if let Some(hw) = handle {
+            self.root.remove_overlay(&hw.revealer);
+        }
+        // The rest goes once the closing tab has let go of its widgets.
+        glib::idle_add_local_once(trim_glibc_heap);
     }
 
     pub fn set_callbacks<M, H, C, F, L, P>(
@@ -1123,8 +1212,11 @@ impl ZenPane {
         if self.state.borrow().drag_autoscroll.is_some() {
             return;
         }
-        let pane = self.clone();
+        let weak = self.downgrade();
         let src = glib::timeout_add_local(Duration::from_millis(40), move || {
+            let Some(pane) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
             let speed = match pane.state.borrow().drag_select_pos {
                 Some((_, y)) => pane.drag_autoscroll_speed(y),
                 None => 0,
@@ -1277,9 +1369,11 @@ impl ZenPane {
             area.queue_render();
         });
 
-        let pane_for_map = self.clone();
+        let weak = self.downgrade();
         self.gl_area.connect_map(move |_| {
-            let p = pane_for_map.clone();
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
             glib::idle_add_local_once(move || {
                 // Every pane of a tab maps when the tab is shown or its
                 // layout is rebuilt; only the tab's active pane takes focus.
@@ -1569,7 +1663,13 @@ impl ZenPane {
     fn setup_input(&self) {
         // IME context + focus lifecycle
         let im = gtk4::IMMulticontext::new();
-        im.set_client_widget(Some(&self.gl_area));
+        // The IM context and the widget hold each other while this is set.
+        let im_realize = im.clone();
+        self.gl_area
+            .connect_realize(move |area| im_realize.set_client_widget(Some(area)));
+        let im_unrealize = im.clone();
+        self.gl_area
+            .connect_unrealize(move |_| im_unrealize.set_client_widget(gtk4::Widget::NONE));
         let state_rc = Rc::clone(&self.state);
         let gl_weak = self.gl_area.downgrade();
         im.connect_commit(move |_, text| {
@@ -1730,8 +1830,11 @@ impl ZenPane {
         left_click.set_button(1);
         let state_rc = Rc::clone(&self.state);
         let gl_weak = self.gl_area.downgrade();
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         left_click.connect_pressed(move |gesture, n_press, x, y| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             let focus_cb = state_rc.borrow().on_focus_requested.clone();
             if let Some(cb) = focus_cb {
                 cb();
@@ -1784,7 +1887,7 @@ impl ZenPane {
         drag_sel.set_button(1);
         let state_rc = Rc::clone(&self.state);
         let gl_weak = self.gl_area.downgrade();
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         drag_sel.connect_drag_update(move |gesture, dx, dy| {
             let drag_mod = state_rc.borrow().config.terminal.pane_drag_modifier;
             if pane_drag_modifier_held(gesture.current_event_state(), drag_mod) {
@@ -1797,6 +1900,9 @@ impl ZenPane {
             if !dragging && dx.hypot(dy) < DRAG_SELECT_THRESHOLD {
                 return;
             }
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             state_rc.borrow_mut().drag_select_pos = Some((sx + dx, sy + dy));
             pane_clone.follow_drag_pointer();
             pane_clone.update_drag_autoscroll();
@@ -1804,13 +1910,19 @@ impl ZenPane {
                 gl.queue_render();
             }
         });
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         drag_sel.connect_drag_end(move |_, _, _| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             pane_clone.state.borrow_mut().drag_select_pos = None;
             pane_clone.stop_drag_autoscroll();
         });
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         drag_sel.connect_cancel(move |_, _| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             pane_clone.state.borrow_mut().drag_select_pos = None;
             pane_clone.stop_drag_autoscroll();
         });
@@ -1822,9 +1934,12 @@ impl ZenPane {
         // Right-click native PopoverMenu
         let right_click = gtk4::GestureClick::new();
         right_click.set_button(3);
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         let state_rc = Rc::clone(&self.state);
         right_click.connect_pressed(move |_, _, x, y| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             let focus_cb = state_rc.borrow().on_focus_requested.clone();
             if let Some(cb) = focus_cb {
                 cb();
@@ -1896,9 +2011,12 @@ impl ZenPane {
         // Motion for cursor & link hover
         let motion = gtk4::EventControllerMotion::new();
         let state_rc = Rc::clone(&self.state);
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         let gl_weak = self.gl_area.downgrade();
         motion.connect_motion(move |ctrl, x, y| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return;
+            };
             let mods = ctrl.current_event_state();
             let is_ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
             let link = pane_clone
@@ -1972,8 +2090,11 @@ impl ZenPane {
 
         // Mouse wheel scrollback
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-        let pane_clone = self.clone();
+        let weak = self.downgrade();
         scroll.connect_scroll(move |_, _dx, dy| {
+            let Some(pane_clone) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let lines = (-dy * 3.0).round() as i32;
             if lines != 0 {
                 pane_clone.state.borrow().terminal.lock_ui().session.scroll_display(lines);
@@ -2064,7 +2185,7 @@ fn ensure_pane_ticker() {
     let mut tick: u64 = 0;
     glib::timeout_add_local(Duration::from_millis(500), move || {
         tick = tick.wrapping_add(1);
-        let entries: Vec<(Rc<RefCell<PaneState>>, gtk4::GLArea)> = ACTIVE_PANES.with(|m| {
+        let entries: Vec<(Rc<RefCell<PaneState>>, TermArea)> = ACTIVE_PANES.with(|m| {
             m.borrow()
                 .values()
                 .filter_map(|e| Some((e.state.upgrade()?, e.gl_area.upgrade()?)))
@@ -2085,7 +2206,7 @@ fn ensure_pane_ticker() {
     });
 }
 
-fn tick_cursor_blink(state_rc: &Rc<RefCell<PaneState>>, gl: &gtk4::GLArea) {
+fn tick_cursor_blink(state_rc: &Rc<RefCell<PaneState>>, gl: &TermArea) {
     let mut st = state_rc.borrow_mut();
     if !st.config.terminal.cursor_blink || !st.is_focused || !st.window_focused {
         return;
@@ -2394,7 +2515,7 @@ fn build_tab_meta(st: &PaneState) -> TabMeta {
 
 fn write_user_bytes(
     state_rc: &Rc<RefCell<PaneState>>,
-    gl_weak: &glib::WeakRef<gtk4::GLArea>,
+    gl_weak: &glib::WeakRef<TermArea>,
     bytes: &[u8],
 ) {
     let cb = {

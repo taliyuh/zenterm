@@ -809,6 +809,24 @@ impl ZenSplitTree {
         st
     }
 
+    /// Ends every pane still in this tree and drops the tree's callback. For a
+    /// tab that is closing; panes that were moved elsewhere have already left.
+    pub fn shutdown(&self) {
+        let (node, cb) = {
+            let mut guard = self.inner.borrow_mut();
+            (guard.tree.take(), guard.on_structure_changed.take())
+        };
+        drop(cb);
+        if let Some(node) = node {
+            let mut panes = Vec::new();
+            node.collect_panes(&mut panes);
+            for (_, pane) in panes {
+                detach_from_parent(&pane.root);
+                pane.shutdown();
+            }
+        }
+    }
+
     pub fn set_on_structure_changed<F: Fn() + 'static>(&self, cb: F) {
         self.inner.borrow_mut().on_structure_changed = Some(Box::new(cb));
     }
@@ -864,7 +882,7 @@ impl ZenSplitTree {
         if valid {
             self.sync_pane_focus();
             if self.is_zoomed() {
-                self.rebuild_widgets();
+                self.apply_zoom();
             }
             self.emit_changed();
         }
@@ -1314,7 +1332,29 @@ impl ZenSplitTree {
         }
     }
 
+    /// Closes a pane. Returns `true` if it is the last one in this tab: it then
+    /// stays in the tree, and closing the tab ends it (see [`Self::shutdown`]).
     pub fn close_leaf_id(&self, target_id: u64) -> bool {
+        let closing = {
+            let guard = self.inner.borrow();
+            let Some(tree) = guard.tree.as_ref() else {
+                return true;
+            };
+            let found = tree.find_pane(target_id);
+            if found.is_some() && tree.count_leaves() <= 1 {
+                return true;
+            }
+            found
+        };
+        let last = self.remove_leaf_id(target_id);
+        if let Some(pane) = closing {
+            detach_from_parent(&pane.root);
+            pane.shutdown();
+        }
+        last
+    }
+
+    fn remove_leaf_id(&self, target_id: u64) -> bool {
         let empty = {
             let mut guard = self.inner.borrow_mut();
             let Some(tree) = guard.tree.take() else {
@@ -1370,13 +1410,7 @@ impl ZenSplitTree {
         let Some(next_id) = find_neighbor_in_direction(&rects, active_id, dx, dy) else {
             return false;
         };
-        self.inner.borrow_mut().active_id = next_id;
-        self.sync_pane_focus();
-        self.emit_changed();
-        if let Some(p) = self.active_pane() {
-            p.grab_terminal_focus();
-        }
-        true
+        self.focus_leaf_id(next_id)
     }
 
     pub fn resize_active(&self, dx: i32, dy: i32) {
@@ -1389,7 +1423,9 @@ impl ZenSplitTree {
                 .is_some_and(|t| t.adjust_parent_ratio(target, dx, dy))
         };
         if changed {
-            self.rebuild_widgets();
+            if let (Some(tree), Some(widget)) = (&self.inner.borrow().tree, self.root.first_child()) {
+                apply_ratios(tree, &widget);
+            }
         }
     }
 
@@ -1403,7 +1439,7 @@ impl ZenSplitTree {
                 guard.zoomed = !guard.zoomed;
             }
         }
-        self.rebuild_widgets();
+        self.apply_zoom();
         self.emit_changed();
         if let Some(p) = self.active_pane() {
             p.grab_terminal_focus();
@@ -1442,28 +1478,46 @@ impl ZenSplitTree {
             self.root.remove(&child);
         }
 
-        let multi = {
+        {
             let guard = self.inner.borrow();
             let Some(tree) = &guard.tree else {
                 return;
             };
-            let multi = !guard.zoomed && tree.count_leaves() >= 2;
-            if guard.zoomed {
-                if let Some(active) = tree.find_pane(guard.active_id) {
-                    self.root.append(&active.root);
-                }
-            } else {
-                let inner_weak = Rc::downgrade(&self.inner);
-                let size = (self.root.width(), self.root.height());
-                let widget = build_split_widget(tree, &inner_weak, size);
-                self.root.append(&widget);
-            }
-            multi
-        };
-        for p in &all {
-            p.set_multi_pane(multi);
+            let inner_weak = Rc::downgrade(&self.inner);
+            let size = (self.root.width(), self.root.height());
+            self.root.append(&build_split_widget(tree, &inner_weak, size));
         }
+        self.apply_zoom();
         self.sync_broadcast_wiring();
+    }
+
+    /// Shows only the active pane while zoomed, else all of them. The others are
+    /// hidden, not taken out of the window: putting a pane back means setting
+    /// up its GL state again.
+    fn apply_zoom(&self) {
+        let ancestors = |pane: &ZenPane| {
+            let top = self.root.clone().upcast::<gtk4::Widget>();
+            std::iter::successors(Some(pane.root.clone().upcast::<gtk4::Widget>()), |w| w.parent())
+                .take_while(move |w| *w != top)
+        };
+        let all = self.all_panes();
+        for w in all.iter().flat_map(ancestors) {
+            w.set_visible(true);
+        }
+        let zoomed = self.is_zoomed();
+        if let Some(active) = self.active_pane().filter(|_| zoomed) {
+            for w in ancestors(&active) {
+                let Some(split) = w.parent().and_downcast::<gtk4::Paned>() else {
+                    break;
+                };
+                for child in [split.start_child(), split.end_child()].into_iter().flatten() {
+                    child.set_visible(child == w);
+                }
+            }
+        }
+        for p in &all {
+            p.set_multi_pane(!zoomed && all.len() >= 2);
+        }
     }
 
     pub fn to_saved_tab(&self) -> SavedTab {
@@ -1599,19 +1653,43 @@ where
     }
 }
 
-/// Width of a split's divider, as `paned.zen-split > separator` sets it.
-const SPLIT_HANDLE_PX: i32 = 8;
+/// Width of a split's divider (`--zen-gap` in style.css) until it can be measured.
+const SPLIT_HANDLE_PX: i32 = 6;
 
-/// Divider position for `ratio` of `total` px, on a 4 px grid.
+thread_local! {
+    /// Set while zenterm moves a divider itself, as opposed to the user.
+    static PLACING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn place_divider(p: &gtk4::Paned, position: i32) {
+    PLACING.set(true);
+    p.set_position(position);
+    PLACING.set(false);
+}
+
+/// Divider position for `ratio` of `total` px, on a 4 px grid. Equal halves
+/// are exactly equal.
 fn ratio_position(total: i32, ratio: f64) -> i32 {
+    if ratio == 0.5 {
+        return total / 2;
+    }
     ((total as f64 * ratio) / 4.0).round() as i32 * 4
 }
 
+/// The space `p`'s two children share: its size without the divider.
 fn paned_extent(p: &gtk4::Paned) -> i32 {
-    match p.orientation() {
+    let size = match p.orientation() {
         gtk4::Orientation::Horizontal => p.width(),
         _ => p.height(),
+    };
+    let mut child = p.first_child();
+    while let Some(c) = child {
+        if c.type_().name() == "GtkPanedHandle" {
+            return size - c.measure(p.orientation(), -1).1;
+        }
+        child = c.next_sibling();
     }
+    size
 }
 
 /// Whether (`x`, `y`) is on `p`'s own divider, not a nested split's.
@@ -1632,7 +1710,6 @@ fn on_own_divider(p: &gtk4::Paned, x: f64, y: f64) -> bool {
 fn sync_ratio_next_frame(
     p: &gtk4::Paned,
     ratio: Rc<RefCell<f64>>,
-    syncing: Rc<RefCell<bool>>,
     initialized: Rc<Cell<bool>>,
     pending: Rc<Cell<bool>>,
 ) {
@@ -1640,17 +1717,39 @@ fn sync_ratio_next_frame(
         return;
     }
     p.add_tick_callback(move |p, _| {
+        if !p.is_mapped() {
+            // Hidden by a zoom. Showing it again syncs it.
+            pending.set(false);
+            return gtk4::glib::ControlFlow::Break;
+        }
         let total = paned_extent(p);
         if total <= 0 {
             return gtk4::glib::ControlFlow::Continue;
         }
         pending.set(false);
-        *syncing.borrow_mut() = true;
-        p.set_position(ratio_position(total, *ratio.borrow()));
-        *syncing.borrow_mut() = false;
+        place_divider(p, ratio_position(total, *ratio.borrow()));
         initialized.set(true);
         gtk4::glib::ControlFlow::Break
     });
+}
+
+/// Moves the dividers of `widget`, built from `node`, whose ratio has changed.
+fn apply_ratios(node: &SplitNode, widget: &gtk4::Widget) {
+    let (SplitNode::Branch { ratio, first, second, .. }, Some(paned)) =
+        (node, widget.downcast_ref::<gtk4::Paned>())
+    else {
+        return;
+    };
+    let position = ratio_position(paned_extent(paned), *ratio.borrow());
+    // A dragged divider can be a little off the grid; leave it there.
+    if (paned.position() - position).abs() > 2 {
+        place_divider(paned, position);
+    }
+    for (node, child) in [(first, paned.start_child()), (second, paned.end_child())] {
+        if let Some(child) = child {
+            apply_ratios(node, &child);
+        }
+    }
 }
 
 /// `size` is the space the widget will get, when known (0 otherwise): splits
@@ -1685,8 +1784,8 @@ fn build_split_widget(
             let total = match orientation {
                 SplitOrientation::Horizontal => w,
                 SplitOrientation::Vertical => h,
-            };
-            let preset = (total > SPLIT_HANDLE_PX).then(|| ratio_position(total, *ratio.borrow()));
+            } - SPLIT_HANDLE_PX;
+            let preset = (total > 0).then(|| ratio_position(total, *ratio.borrow()));
             let (size1, size2) = match (preset, orientation) {
                 (Some(pos), SplitOrientation::Horizontal) => ((pos, h), (w - pos - SPLIT_HANDLE_PX, h)),
                 (Some(pos), SplitOrientation::Vertical) => ((w, pos), (w, h - pos - SPLIT_HANDLE_PX)),
@@ -1703,14 +1802,12 @@ fn build_split_widget(
 
             let ratio_rc = Rc::clone(ratio);
             let paned_weak = paned.downgrade();
-            let syncing = Rc::new(RefCell::new(false));
             let initialized = Rc::new(Cell::new(preset.is_some()));
             let sync_pending = Rc::new(Cell::new(false));
 
             // Re-apply the ratio whenever the split is shown again.
-            let (r_map, s_map, i_map, p_map) = (
+            let (r_map, i_map, p_map) = (
                 Rc::clone(&ratio_rc),
-                Rc::clone(&syncing),
                 Rc::clone(&initialized),
                 Rc::clone(&sync_pending),
             );
@@ -1718,18 +1815,16 @@ fn build_split_widget(
                 sync_ratio_next_frame(
                     p,
                     Rc::clone(&r_map),
-                    Rc::clone(&s_map),
                     Rc::clone(&i_map),
                     Rc::clone(&p_map),
                 );
             });
 
-            let syncing_pos = Rc::clone(&syncing);
             let ratio_pos = Rc::clone(&ratio_rc);
             let init_pos = Rc::clone(&initialized);
             let pending_pos = Rc::clone(&sync_pending);
             paned.connect_position_notify(move |p| {
-                if *syncing_pos.borrow() {
+                if PLACING.get() {
                     return;
                 }
                 if let Some(p2) = paned_weak.upgrade() {
@@ -1739,7 +1834,6 @@ fn build_split_widget(
                         sync_ratio_next_frame(
                             p,
                             Rc::clone(&ratio_pos),
-                            Rc::clone(&syncing_pos),
                             Rc::clone(&init_pos),
                             Rc::clone(&pending_pos),
                         );
@@ -1749,9 +1843,7 @@ fn build_split_widget(
                         let mid = total / 2;
                         if (p.position() - mid).abs() <= 10 {
                             if p.position() != mid {
-                                *syncing_pos.borrow_mut() = true;
-                                p.set_position(mid);
-                                *syncing_pos.borrow_mut() = false;
+                                place_divider(p, mid);
                             }
                             *ratio_pos.borrow_mut() = 0.5;
                             return;
@@ -1771,7 +1863,6 @@ fn build_split_widget(
             dbl_click.set_button(1);
             dbl_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let paned_dbl = paned.downgrade();
-            let syncing_dbl = Rc::clone(&syncing);
             let ratio_dbl = Rc::clone(&ratio_rc);
             let inner_dbl = inner_weak.clone();
             let last_press: Rc<Cell<Option<(u32, f64, f64)>>> = Rc::new(Cell::new(None));
@@ -1800,9 +1891,7 @@ fn build_split_widget(
                 let total = paned_extent(&p);
                 if total > 40 {
                     g.set_state(gtk4::EventSequenceState::Claimed);
-                    *syncing_dbl.borrow_mut() = true;
-                    p.set_position(total / 2);
-                    *syncing_dbl.borrow_mut() = false;
+                    place_divider(&p, total / 2);
                     *ratio_dbl.borrow_mut() = 0.5;
                     if let Some(rc) = inner_dbl.upgrade() {
                         if let Some(cb) = &rc.borrow().on_structure_changed {

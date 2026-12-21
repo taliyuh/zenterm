@@ -533,7 +533,17 @@ fn create_window(
         let cfg = cfg_close.lock().unwrap().config().clone();
         persist_windows(&windows_rm.borrow(), &cfg, standalone, &last_saved_close);
         if let Some(target) = win_weak.upgrade() {
-            windows_rm.borrow_mut().retain(|w| w.window != target);
+            let closing: Vec<ZenWindow> = windows_rm
+                .borrow_mut()
+                .extract_if(.., |w| w.window == target)
+                .collect();
+            // Once the window is gone: a pane torn down while it still has the
+            // focus on screen stays referenced by the window.
+            glib::idle_add_local_once(move || {
+                for w in closing {
+                    w.shutdown();
+                }
+            });
         }
         glib::Propagation::Proceed
     });
