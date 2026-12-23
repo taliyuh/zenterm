@@ -38,7 +38,7 @@ pub fn run() -> glib::ExitCode {
     let cfg_mgr = Arc::new(Mutex::new(ConfigManager::load_or_default(&cfg_path)));
     let initial_cfg = cfg_mgr.lock().unwrap().config().clone();
 
-    let windows: Rc<RefCell<Vec<ZenWindow>>> = Rc::new(RefCell::new(Vec::new()));
+    let windows: Rc<RefCell<Vec<Rc<ZenWindow>>>> = Rc::new(RefCell::new(Vec::new()));
     let dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>> = Rc::new(RefCell::new(None));
     let last_saved_toml: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let history: SharedHistory = Rc::new(RefCell::new(HistoryStore::new(standalone)));
@@ -328,7 +328,7 @@ fn sync_restore_action_state(app: &adw::Application, enabled: bool) {
 }
 
 fn persist_windows(
-    windows: &[ZenWindow],
+    windows: &[Rc<ZenWindow>],
     cfg: &Config,
     standalone: bool,
     last_saved_toml: &Rc<RefCell<Option<String>>>,
@@ -338,7 +338,7 @@ fn persist_windows(
     }
     let saved_windows: Vec<SavedWindow> = windows
         .iter()
-        .map(ZenWindow::snapshot_window)
+        .map(|w| w.snapshot_window())
         .filter(|w| !w.tabs.is_empty())
         .collect();
     if saved_windows.is_empty() {
@@ -364,7 +364,7 @@ fn restore_saved_session(
     saved: &SavedSession,
     config: Config,
     is_dark: bool,
-    windows: Rc<RefCell<Vec<ZenWindow>>>,
+    windows: Rc<RefCell<Vec<Rc<ZenWindow>>>>,
     cfg_mgr: Arc<Mutex<ConfigManager>>,
     dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>>,
     last_saved_toml: Rc<RefCell<Option<String>>>,
@@ -416,13 +416,13 @@ fn create_window(
     app: &adw::Application,
     config: Config,
     is_dark: bool,
-    windows: Rc<RefCell<Vec<ZenWindow>>>,
+    windows: Rc<RefCell<Vec<Rc<ZenWindow>>>>,
     cfg_mgr: Arc<Mutex<ConfigManager>>,
     dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>>,
     last_saved_toml: Rc<RefCell<Option<String>>>,
     history: SharedHistory,
     standalone: bool,
-) -> ZenWindow {
+) -> Rc<ZenWindow> {
     let app_clone = app.clone();
     let windows_cb = Rc::clone(&windows);
     let cfg_mgr_cb = Arc::clone(&cfg_mgr);
@@ -538,7 +538,7 @@ fn create_window(
         let cfg = cfg_close.lock().unwrap().config().clone();
         persist_windows(&windows_rm.borrow(), &cfg, standalone, &last_saved_close);
         if let Some(target) = win_weak.upgrade() {
-            let closing: Vec<ZenWindow> = windows_rm
+            let closing: Vec<Rc<ZenWindow>> = windows_rm
                 .borrow_mut()
                 .extract_if(.., |w| w.window == target)
                 .collect();
@@ -661,7 +661,7 @@ fn parse_cli_args(args: &[String]) -> (Option<PathBuf>, Option<(PathBuf, Vec<Str
     (cwd, exec_cmd)
 }
 
-fn maybe_schedule_self_test(zw: ZenWindow) {
+fn maybe_schedule_self_test(zw: Rc<ZenWindow>) {
     let Ok(out_path) = std::env::var("ZENTERM_SELF_TEST_PNG") else {
         if std::env::var("ZENTERM_SELF_TEST").as_deref() != Ok("1") {
             return;
@@ -672,7 +672,7 @@ fn maybe_schedule_self_test(zw: ZenWindow) {
     run_self_test(zw, Some(out_path));
 }
 
-fn run_self_test(zw: ZenWindow, screenshot_path: Option<String>) {
+fn run_self_test(zw: Rc<ZenWindow>, screenshot_path: Option<String>) {
     use gtk4::gsk;
     use gtk4::prelude::*;
 

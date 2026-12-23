@@ -29,22 +29,24 @@ pub enum SpawnWindowSource {
     Tree(ZenSplitTree),
 }
 
-#[derive(Clone)]
+/// One terminal window. The app's list of open windows is what keeps it alive:
+/// handlers of its widgets must only hold it weakly (`#[weak]`), or the window
+/// and all its widgets would stay in memory after it is closed.
 pub struct ZenWindow {
     pub window: adw::ApplicationWindow,
     pub tab_view: adw::TabView,
-    pub tab_strip: ZenTabStrip,
+    pub tab_strip: Rc<ZenTabStrip>,
     topbar: gtk4::Box,
     status_pill: gtk4::Button,
     hud_revealer: gtk4::Revealer,
     hud_label: gtk4::Label,
     hud_hide_source: Rc<RefCell<Option<glib::SourceId>>>,
     trees: Rc<RefCell<HashMap<usize, ZenSplitTree>>>,
-    palette: CommandPalette,
-    docker_picker: DockerPicker,
-    history_overlay: HistoryOverlay,
-    search_pill: SearchPill,
-    paste_guard: PasteGuardSheet,
+    palette: Rc<CommandPalette>,
+    docker_picker: Rc<DockerPicker>,
+    history_overlay: Rc<HistoryOverlay>,
+    search_pill: Rc<SearchPill>,
+    paste_guard: Rc<PasteGuardSheet>,
     url_pill: UrlHoverPill,
     quick_select: Rc<RefCell<QuickSelectState>>,
     history: SharedHistory,
@@ -52,6 +54,45 @@ pub struct ZenWindow {
     is_dark: Rc<RefCell<bool>>,
     on_spawn_window: Rc<RefCell<Option<Box<dyn Fn(SpawnWindowSource, i32, i32)>>>>,
     on_open_settings: Rc<RefCell<Option<Box<dyn Fn(adw::ApplicationWindow)>>>>,
+}
+
+/// What a `win.` action does.
+type WindowAction = Box<dyn Fn(&Rc<ZenWindow>)>;
+
+/// The main menu. All windows share one: GTK (seen in 4.22) never frees a menu
+/// with sections once a button has shown it.
+fn main_menu() -> gtk4::gio::Menu {
+    thread_local! {
+        static MENU: gtk4::gio::Menu = build_main_menu();
+    }
+    MENU.with(Clone::clone)
+}
+
+fn build_main_menu() -> gtk4::gio::Menu {
+    let menu_model = gtk4::gio::Menu::new();
+    let s1 = gtk4::gio::Menu::new();
+    s1.append(Some("New Tab"), Some("win.new-tab"));
+    s1.append(Some("New Window"), Some("win.new-window"));
+    s1.append(Some("Attach to Container…"), Some("win.docker-picker"));
+    s1.append(Some("Save Tabs Between Sessions"), Some("app.restore-session"));
+    menu_model.append_section(None, &s1);
+    let s2 = gtk4::gio::Menu::new();
+    s2.append(Some("Command Palette…"), Some("win.command-palette"));
+    s2.append(Some("Command History…"), Some("win.history-search"));
+    s2.append(Some("Find…"), Some("win.find"));
+    s2.append(Some("Split Right"), Some("win.split-horizontal"));
+    s2.append(Some("Split Down"), Some("win.split-vertical"));
+    menu_model.append_section(None, &s2);
+    let s3 = gtk4::gio::Menu::new();
+    s3.append(Some("Copy"), Some("win.copy"));
+    s3.append(Some("Paste"), Some("win.paste"));
+    s3.append(Some("Copy All Scrollback"), Some("win.copy-all"));
+    s3.append(Some("Copy Last Command and Output"), Some("win.copy-last-output"));
+    menu_model.append_section(None, &s3);
+    let s4 = gtk4::gio::Menu::new();
+    s4.append(Some("Preferences…"), Some("win.settings"));
+    menu_model.append_section(None, &s4);
+    menu_model
 }
 
 impl ZenWindow {
@@ -62,7 +103,7 @@ impl ZenWindow {
         history: SharedHistory,
         on_spawn_window: W,
         on_open_settings: S,
-    ) -> Self
+    ) -> Rc<Self>
     where
         W: Fn(SpawnWindowSource, i32, i32) + 'static,
         S: Fn(adw::ApplicationWindow) + 'static,
@@ -120,30 +161,6 @@ impl ZenWindow {
         status_pill.set_focus_on_click(false);
         status_pill.set_visible(false);
 
-        let menu_model = gtk4::gio::Menu::new();
-        let s1 = gtk4::gio::Menu::new();
-        s1.append(Some("New Tab"), Some("win.new-tab"));
-        s1.append(Some("New Window"), Some("win.new-window"));
-        s1.append(Some("Attach to Container…"), Some("win.docker-picker"));
-        s1.append(Some("Save Tabs Between Sessions"), Some("app.restore-session"));
-        menu_model.append_section(None, &s1);
-        let s2 = gtk4::gio::Menu::new();
-        s2.append(Some("Command Palette…"), Some("win.command-palette"));
-        s2.append(Some("Command History…"), Some("win.history-search"));
-        s2.append(Some("Find…"), Some("win.find"));
-        s2.append(Some("Split Right"), Some("win.split-horizontal"));
-        s2.append(Some("Split Down"), Some("win.split-vertical"));
-        menu_model.append_section(None, &s2);
-        let s3 = gtk4::gio::Menu::new();
-        s3.append(Some("Copy"), Some("win.copy"));
-        s3.append(Some("Paste"), Some("win.paste"));
-        s3.append(Some("Copy All Scrollback"), Some("win.copy-all"));
-        s3.append(Some("Copy Last Command and Output"), Some("win.copy-last-output"));
-        menu_model.append_section(None, &s3);
-        let s4 = gtk4::gio::Menu::new();
-        s4.append(Some("Preferences…"), Some("win.settings"));
-        menu_model.append_section(None, &s4);
-
         let menu_btn = gtk4::MenuButton::new();
         menu_btn.set_icon_name("open-menu-symbolic");
         menu_btn.add_css_class("zen-menu-btn");
@@ -151,7 +168,7 @@ impl ZenWindow {
         menu_btn.set_valign(gtk4::Align::Center);
         menu_btn.set_focusable(false);
         menu_btn.set_focus_on_click(false);
-        menu_btn.set_menu_model(Some(&menu_model));
+        menu_btn.set_menu_model(Some(&main_menu()));
 
         let end_controls = gtk4::WindowControls::new(gtk4::PackType::End);
 
@@ -205,7 +222,7 @@ impl ZenWindow {
         hud_revealer.set_child(Some(&hud_label));
         overlay.add_overlay(&hud_revealer);
 
-        let zw = Self {
+        let zw = Rc::new(Self {
             window,
             tab_view,
             tab_strip,
@@ -227,17 +244,16 @@ impl ZenWindow {
             is_dark: Rc::new(RefCell::new(is_dark)),
             on_spawn_window: Rc::new(RefCell::new(Some(Box::new(on_spawn_window)))),
             on_open_settings: Rc::new(RefCell::new(Some(Box::new(on_open_settings)))),
-        };
+        });
 
         // Right-click on `+` opens Docker picker
         let plus_right = gtk4::GestureClick::new();
         plus_right.set_button(3);
-        let zw_plus = zw.clone();
-        plus_right.connect_pressed(move |gesture, _, _, _| {
+        plus_right.connect_pressed(glib::clone!(#[weak] zw, move |gesture, _, _, _| {
             // Otherwise the title bar opens the window menu as well.
             gesture.set_state(gtk4::EventSequenceState::Claimed);
-            zw_plus.open_docker_picker();
-        });
+            zw.open_docker_picker();
+        }));
         new_tab_btn.add_controller(plus_right);
 
         zw.wire_viewport_drop(&viewport_overlay, &drop_overlay);
@@ -251,7 +267,7 @@ impl ZenWindow {
     }
 
     pub fn spawn_tab(
-        &self,
+        self: &Rc<Self>,
         cwd: Option<PathBuf>,
         program_override: Option<(PathBuf, Vec<String>)>,
     ) {
@@ -299,7 +315,7 @@ impl ZenWindow {
         }
     }
 
-    pub fn restore_tab(&self, saved: &SavedTab) -> bool {
+    pub fn restore_tab(self: &Rc<Self>, saved: &SavedTab) -> bool {
         let cfg = self.config.borrow().clone();
         let dark = *self.is_dark.borrow();
         let mut spawn_leaf = |leaf: &SavedLeaf| -> Option<ZenPane> {
@@ -349,7 +365,7 @@ impl ZenWindow {
     }
 
     pub fn split_active(
-        &self,
+        self: &Rc<Self>,
         orientation: SplitOrientation,
         program_override: Option<(PathBuf, Vec<String>)>,
     ) {
@@ -377,7 +393,7 @@ impl ZenWindow {
         self.sync_page_visual(&page, &tree);
     }
 
-    pub fn adopt_tree_page(&self, page: &adw::TabPage, tree: ZenSplitTree) {
+    pub fn adopt_tree_page(self: &Rc<Self>, page: &adw::TabPage, tree: ZenSplitTree) {
         self.register_tree_page(page, tree.clone());
         for pane in tree.all_panes() {
             self.wire_pane_callbacks(page, &tree, &pane);
@@ -385,7 +401,7 @@ impl ZenWindow {
         self.sync_page_visual(page, &tree);
     }
 
-    pub fn spawn_tab_from_tree(&self, tree: ZenSplitTree, insert_idx: Option<i32>) -> adw::TabPage {
+    pub fn spawn_tab_from_tree(self: &Rc<Self>, tree: ZenSplitTree, insert_idx: Option<i32>) -> adw::TabPage {
         let page = match insert_idx {
             Some(idx) => {
                 let clamped = idx.clamp(0, self.tab_view.n_pages());
@@ -401,14 +417,14 @@ impl ZenWindow {
         page
     }
 
-    pub fn spawn_tab_from_pane(&self, pane: ZenPane, insert_idx: Option<i32>) -> adw::TabPage {
+    pub fn spawn_tab_from_pane(self: &Rc<Self>, pane: ZenPane, insert_idx: Option<i32>) -> adw::TabPage {
         crate::split_tree::detach_from_parent(&pane.root);
         let tree = ZenSplitTree::new(pane);
         self.spawn_tab_from_tree(tree, insert_idx)
     }
 
     pub fn merge_tab_into_page(
-        &self,
+        self: &Rc<Self>,
         target_page: &adw::TabPage,
         source_view: &adw::TabView,
         source_page: &adw::TabPage,
@@ -448,7 +464,7 @@ impl ZenWindow {
     }
 
     pub fn move_pane_to_page(
-        &self,
+        self: &Rc<Self>,
         target_page: &adw::TabPage,
         source_view: &adw::TabView,
         source_page: &adw::TabPage,
@@ -484,7 +500,7 @@ impl ZenWindow {
     }
 
     pub fn drop_pane_to_new_tab(
-        &self,
+        self: &Rc<Self>,
         source_view: &adw::TabView,
         source_page: &adw::TabPage,
         source_tree: &ZenSplitTree,
@@ -563,28 +579,23 @@ impl ZenWindow {
         }
     }
 
-    fn register_tree_page(&self, page: &adw::TabPage, tree: ZenSplitTree) {
+    fn register_tree_page(self: &Rc<Self>, page: &adw::TabPage, tree: ZenSplitTree) {
         let key = tree.root.as_ptr() as usize;
         self.trees.borrow_mut().insert(key, tree.clone());
-        let zw = self.clone();
         let page_weak = page.downgrade();
         let tree_c = tree.clone();
-        tree.set_on_structure_changed(move || {
+        tree.set_on_structure_changed(glib::clone!(#[weak(rename_to = zw)] self, move || {
             if let Some(p) = page_weak.upgrade() {
                 zw.sync_page_visual(&p, &tree_c);
             }
-        });
+        }));
         self.sync_page_visual(page, &tree);
     }
 
-    fn wire_pane_callbacks(&self, page: &adw::TabPage, tree: &ZenSplitTree, pane: &ZenPane) {
-        let zw_meta = self.clone();
+    fn wire_pane_callbacks(self: &Rc<Self>, page: &adw::TabPage, tree: &ZenSplitTree, pane: &ZenPane) {
         let page_weak = page.downgrade();
         let tree_c1 = tree.clone();
 
-        let zw_hud = self.clone();
-
-        let zw_close = self.clone();
         let page_weak2 = page.downgrade();
         let tree_c2 = tree.clone();
         let pane_c2 = pane.clone();
@@ -593,79 +604,75 @@ impl ZenWindow {
         let pane_c3 = pane.clone();
         let pane_meta = pane.clone();
 
-        let zw_url = self.clone();
-
-        let zw_paste = self.clone();
         let pane_c4 = pane.clone();
 
-        let zw_hist = self.clone();
-        pane.set_on_history_requested(move || {
-            zw_hist.open_history_overlay();
-        });
+        pane.set_on_history_requested(glib::clone!(#[weak(rename_to = zw)] self, move || {
+            zw.open_history_overlay();
+        }));
 
-        let zw_drag = self.clone();
         let page_weak_d = page.downgrade();
         let tree_d = tree.clone();
         let pane_d = pane.clone();
 
-        let zw_tear = self.clone();
         let page_weak_t = page.downgrade();
         let tree_t = tree.clone();
         let pane_t = pane.clone();
 
-        let zw_pop = self.clone();
         let page_weak_p = page.downgrade();
         let tree_p = tree.clone();
         let pane_p = pane.clone();
 
-        let zw_zoom = self.clone();
         pane.set_pane_tile_callbacks(
-            move || {
-                let source_page = page_weak_d.upgrade()?;
-                let leaf_id = tree_d.leaf_id_for_pane(&pane_d)?;
-                Some(drag::register_drag(DragPayload::Pane {
-                    source_view: zw_drag.tab_view.clone(),
-                    source_page,
-                    source_tree: tree_d.clone(),
-                    leaf_id,
-                }))
-            },
-            move || {
+            glib::clone!(
+                #[weak(rename_to = zw)] self,
+                #[upgrade_or] None,
+                move || {
+                    let source_page = page_weak_d.upgrade()?;
+                    let leaf_id = tree_d.leaf_id_for_pane(&pane_d)?;
+                    Some(drag::register_drag(DragPayload::Pane {
+                        source_view: zw.tab_view.clone(),
+                        source_page,
+                        source_tree: tree_d.clone(),
+                        leaf_id,
+                    }))
+                }
+            ),
+            glib::clone!(#[weak(rename_to = zw)] self, move || {
                 let Some(source_page) = page_weak_t.upgrade() else {
                     return;
                 };
                 let Some(leaf_id) = tree_t.leaf_id_for_pane(&pane_t) else {
                     return;
                 };
-                zw_tear.tear_out_pane_to_new_window(
-                    &zw_tear.tab_view,
+                zw.tear_out_pane_to_new_window(
+                    &zw.tab_view,
                     &source_page,
                     &tree_t,
                     leaf_id,
                 );
-            },
-            move || {
+            }),
+            glib::clone!(#[weak(rename_to = zw)] self, move || {
                 let Some(source_page) = page_weak_p.upgrade() else {
                     return;
                 };
                 let Some(leaf_id) = tree_p.leaf_id_for_pane(&pane_p) else {
                     return;
                 };
-                let pos = zw_pop.tab_view.page_position(&source_page) + 1;
-                zw_pop.drop_pane_to_new_tab(&zw_pop.tab_view, &source_page, &tree_p, leaf_id, pos);
-            },
-            move || {
-                if let Some(tree) = zw_zoom.active_tree() {
+                let pos = zw.tab_view.page_position(&source_page) + 1;
+                zw.drop_pane_to_new_tab(&zw.tab_view, &source_page, &tree_p, leaf_id, pos);
+            }),
+            glib::clone!(#[weak(rename_to = zw)] self, move || {
+                if let Some(tree) = zw.active_tree() {
                     let (zoomed, idx, total) = tree.toggle_zoom();
                     if zoomed {
-                        zw_zoom.show_hud(format!("Zoomed · {idx} of {total} · Ctrl+Shift+Z"));
+                        zw.show_hud(format!("Zoomed · {idx} of {total} · Ctrl+Shift+Z"));
                     }
                 }
-            },
+            }),
         );
 
         pane.set_callbacks(
-            move |meta| {
+            glib::clone!(#[weak(rename_to = zw)] self, move |meta| {
                 if let Some(p) = page_weak.upgrade() {
                     if tree_c1
                         .active_pane()
@@ -673,33 +680,33 @@ impl ZenWindow {
                         || tree_c1.pane_count() == 1
                     {
                         p.set_title(&meta.title);
-                        zw_meta.sync_page_visual(&p, &tree_c1);
+                        zw.sync_page_visual(&p, &tree_c1);
                     }
                 }
-            },
-            move |msg| {
-                zw_hud.show_hud(msg);
-            },
-            move || {
+            }),
+            glib::clone!(#[weak(rename_to = zw)] self, move |msg| {
+                zw.show_hud(msg);
+            }),
+            glib::clone!(#[weak(rename_to = zw)] self, move || {
                 if tree_c2.close_pane(&pane_c2) {
                     if let Some(p) = page_weak2.upgrade() {
-                        zw_close.tab_view.close_page(&p);
+                        zw.tab_view.close_page(&p);
                     }
                 }
-            },
+            }),
             move || {
                 tree_c3.focus_pane(&pane_c3);
             },
-            move |hovered, rel_x| {
-                zw_url.url_pill.update(hovered, rel_x);
-            },
-            move |text, report, target| {
+            glib::clone!(#[weak(rename_to = zw)] self, move |hovered, rel_x| {
+                zw.url_pill.update(hovered, rel_x);
+            }),
+            glib::clone!(#[weak(rename_to = zw)] self, move |text, report, target| {
                 // The label from a copy just before would cover the sheet.
-                zw_paste.hud_revealer.set_reveal_child(false);
-                zw_paste
+                zw.hud_revealer.set_reveal_child(false);
+                zw
                     .paste_guard
                     .open(pane_c4.clone(), text, report, target);
-            },
+            }),
         );
     }
 
@@ -852,102 +859,103 @@ impl ZenWindow {
         let _ = &self.topbar;
     }
 
-    fn wire_overlays(&self) {
-        let zw = self.clone();
-        let restore = move || {
+    fn wire_overlays(self: &Rc<Self>) {
+        let restore = glib::clone!(#[weak(rename_to = zw)] self, move || {
             if let Some(p) = zw.active_pane() {
                 p.grab_terminal_focus();
             }
-        };
+        });
 
         self.palette.set_on_close(restore.clone());
         self.history_overlay.set_on_close(restore.clone());
         self.search_pill.set_on_close(restore.clone());
         self.paste_guard.set_on_close(restore.clone());
 
-        let zw_d = self.clone();
         self.docker_picker.set_callbacks(
-            move |container, as_split, as_root| {
+            glib::clone!(#[weak(rename_to = zw)] self, move |container, as_split, as_root| {
                 let cmd = container_spawn_command(&container, as_root);
                 if as_split {
-                    zw_d.split_active(SplitOrientation::Horizontal, Some(cmd));
+                    zw.split_active(SplitOrientation::Horizontal, Some(cmd));
                 } else {
-                    zw_d.spawn_tab(None, Some(cmd));
+                    zw.spawn_tab(None, Some(cmd));
                 }
-            },
+            }),
             restore,
         );
 
         // QuickSelect window-level capture controller
         let qs_ctrl = gtk4::EventControllerKey::new();
         qs_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let zw_qs = self.clone();
-        qs_ctrl.connect_key_pressed(move |_, keyval, _, state| {
-            let mut qs = zw_qs.quick_select.borrow_mut();
-            if !qs.active {
-                return glib::Propagation::Proceed;
-            }
-            if keyval == gtk4::gdk::Key::Escape {
-                if let Some(p) = qs.pane.take() {
-                    p.set_quick_select(None);
+        qs_ctrl.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, state| {
+                let mut qs = zw.quick_select.borrow_mut();
+                if !qs.active {
+                    return glib::Propagation::Proceed;
                 }
-                qs.active = false;
-                qs.matches.clear();
-                qs.typed.clear();
-                drop(qs);
-                zw_qs.hud_revealer.set_reveal_child(false);
-                return glib::Propagation::Stop;
-            }
-            if keyval == gtk4::gdk::Key::BackSpace {
-                qs.typed.pop();
-                if let Some(p) = &qs.pane {
-                    p.set_quick_select(Some((qs.matches.clone(), qs.typed.clone())));
-                }
-                return glib::Propagation::Stop;
-            }
-            if let Some(ch) = keyval.to_unicode() {
-                if ch.is_ascii_alphabetic() {
-                    let lc = ch.to_ascii_lowercase();
-                    qs.typed.push(lc);
-                    let typed_now = qs.typed.clone();
-                    let exact = qs.matches.iter().find(|m| m.label == typed_now).cloned();
-                    let any_prefix = qs.matches.iter().any(|m| m.label.starts_with(&typed_now));
-
-                    if let Some(matched) = exact {
-                        if let Some(p) = qs.pane.take() {
-                            p.set_quick_select(None);
-                            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-                            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                            if ctrl {
-                                let _ = gtk4::gio::AppInfo::launch_default_for_uri(
-                                    &matched.text,
-                                    gtk4::gio::AppLaunchContext::NONE,
-                                );
-                            } else {
-                                if let Some(d) = gtk4::gdk::Display::default() {
-                                    d.clipboard().set_text(&matched.text);
-                                }
-                                if shift {
-                                    p.write_paste_text(&matched.text);
-                                }
-                            }
-                            zw_qs.show_hud(format!("Copied {}", matched.text));
-                        }
-                        qs.active = false;
-                        qs.matches.clear();
-                        qs.typed.clear();
-                        return glib::Propagation::Stop;
-                    } else if !any_prefix {
-                        qs.typed.pop();
+                if keyval == gtk4::gdk::Key::Escape {
+                    if let Some(p) = qs.pane.take() {
+                        p.set_quick_select(None);
                     }
+                    qs.active = false;
+                    qs.matches.clear();
+                    qs.typed.clear();
+                    drop(qs);
+                    zw.hud_revealer.set_reveal_child(false);
+                    return glib::Propagation::Stop;
+                }
+                if keyval == gtk4::gdk::Key::BackSpace {
+                    qs.typed.pop();
                     if let Some(p) = &qs.pane {
                         p.set_quick_select(Some((qs.matches.clone(), qs.typed.clone())));
                     }
                     return glib::Propagation::Stop;
                 }
+                if let Some(ch) = keyval.to_unicode() {
+                    if ch.is_ascii_alphabetic() {
+                        let lc = ch.to_ascii_lowercase();
+                        qs.typed.push(lc);
+                        let typed_now = qs.typed.clone();
+                        let exact = qs.matches.iter().find(|m| m.label == typed_now).cloned();
+                        let any_prefix = qs.matches.iter().any(|m| m.label.starts_with(&typed_now));
+
+                        if let Some(matched) = exact {
+                            if let Some(p) = qs.pane.take() {
+                                p.set_quick_select(None);
+                                let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                                let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                                if ctrl {
+                                    let _ = gtk4::gio::AppInfo::launch_default_for_uri(
+                                        &matched.text,
+                                        gtk4::gio::AppLaunchContext::NONE,
+                                    );
+                                } else {
+                                    if let Some(d) = gtk4::gdk::Display::default() {
+                                        d.clipboard().set_text(&matched.text);
+                                    }
+                                    if shift {
+                                        p.write_paste_text(&matched.text);
+                                    }
+                                }
+                                zw.show_hud(format!("Copied {}", matched.text));
+                            }
+                            qs.active = false;
+                            qs.matches.clear();
+                            qs.typed.clear();
+                            return glib::Propagation::Stop;
+                        } else if !any_prefix {
+                            qs.typed.pop();
+                        }
+                        if let Some(p) = &qs.pane {
+                            p.set_quick_select(Some((qs.matches.clone(), qs.typed.clone())));
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Stop
             }
-            glib::Propagation::Stop
-        });
+        ));
         self.window.add_controller(qs_ctrl);
     }
 
@@ -1035,7 +1043,7 @@ impl ZenWindow {
         self.palette.open(items, self.window.width());
     }
 
-    pub fn open_join_tab_picker(&self) {
+    pub fn open_join_tab_picker(self: &Rc<Self>) {
         if self.palette.is_open() {
             self.palette.close();
             return;
@@ -1057,16 +1065,15 @@ impl ZenWindow {
                 .active_pane()
                 .and_then(|ap| ap.current_meta().full_cwd)
                 .unwrap_or_default();
-            let zw = self.clone();
             let tp = target_page.clone();
             items.push(PaletteItem {
                 prefix: '+',
                 label: format!("Join {} · Tab {}", p.title(), i + 1),
                 secondary,
                 shortcut: "",
-                action: Rc::new(move || {
+                action: Rc::new(glib::clone!(#[weak(rename_to = zw)] self, move || {
                     zw.merge_tab_into_page(&tp, &zw.tab_view, &p, &src_tree, None, DropZone::Right);
-                }),
+                })),
             });
         }
         if items.is_empty() {
@@ -1076,7 +1083,7 @@ impl ZenWindow {
         self.palette.open(items, self.window.width());
     }
 
-    pub fn tile_selected_tabs(&self) {
+    pub fn tile_selected_tabs(self: &Rc<Self>) {
         let mut pages = self.tab_strip.multi_selected_pages();
         if pages.len() < 2 {
             let n = self.tab_view.n_pages();
@@ -1117,7 +1124,7 @@ impl ZenWindow {
         self.show_hud(format!("Tiled {count} tabs"));
     }
 
-    pub fn unsplit_active_tab(&self) {
+    pub fn unsplit_active_tab(self: &Rc<Self>) {
         let Some(page) = self.tab_view.selected_page() else {
             return;
         };
@@ -1145,7 +1152,7 @@ impl ZenWindow {
         self.show_hud(format!("Unsplit into {count} tabs"));
     }
 
-    pub fn duplicate_active_tab(&self) {
+    pub fn duplicate_active_tab(self: &Rc<Self>) {
         let Some(pane) = self.active_pane() else {
             return;
         };
@@ -1222,144 +1229,170 @@ impl ZenWindow {
         self.hud_revealer.set_reveal_child(true);
     }
 
-    fn wire_tab_events(&self) {
-        let zw_rename = self.clone();
-        let zw_detach = self.clone();
-        let zw_get = self.clone();
-        let zw_adopt = self.clone();
-        let zw_merge = self.clone();
-        let zw_pane_tab = self.clone();
-        let zw_pane_merge = self.clone();
-
-        let zw_focus_pane = self.clone();
-        let zw_pop_pane = self.clone();
-        let zw_close_pane = self.clone();
+    fn wire_tab_events(self: &Rc<Self>) {
 
         self.tab_strip.set_callbacks(TabStripCallbacks {
-            on_rename: Rc::new(move |page, new_title| {
-                if let Some(tree) = zw_rename.tree_for_page(&page) {
+            on_rename: Rc::new(glib::clone!(#[weak(rename_to = zw)] self, move |page, new_title| {
+                if let Some(tree) = zw.tree_for_page(&page) {
                     if let Some(pane) = tree.active_pane() {
                         pane.set_custom_title(new_title);
                     }
                 }
-            }),
-            on_detach_to_new_window: Rc::new(move |src_view, page, tree| {
-                if let Some(cb) = &*zw_detach.on_spawn_window.borrow() {
-                    cb(
-                        SpawnWindowSource::TransferTab {
-                            source_view: src_view,
-                            page,
-                            tree,
-                        },
-                        zw_detach.window.width(),
-                        zw_detach.window.height(),
-                    );
+            })),
+            on_detach_to_new_window: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |src_view, page, tree| {
+                    if let Some(cb) = &*zw.on_spawn_window.borrow() {
+                        cb(
+                            SpawnWindowSource::TransferTab {
+                                source_view: src_view,
+                                page,
+                                tree,
+                            },
+                            zw.window.width(),
+                            zw.window.height(),
+                        );
+                    };
                 }
-            }),
-            on_get_tree: Rc::new(move |page| zw_get.tree_for_page(page)),
-            on_adopt_tree: Rc::new(move |page, tree| zw_adopt.adopt_tree_page(page, tree)),
-            on_merge_tab: Rc::new(move |target_page, src_view, src_page, src_tree| {
-                zw_merge.merge_tab_into_page(
-                    target_page,
-                    &src_view,
-                    &src_page,
-                    &src_tree,
-                    None,
-                    DropZone::Right,
-                );
-            }),
-            on_drop_pane_new_tab: Rc::new(
-                move |src_view, src_page, src_tree, leaf_id, idx| {
-                    zw_pane_tab.drop_pane_to_new_tab(
-                        &src_view,
-                        &src_page,
-                        &src_tree,
-                        leaf_id,
-                        idx,
-                    );
-                },
-            ),
-            on_drop_pane_merge: Rc::new(
-                move |target_page, src_view, src_page, src_tree, leaf_id| {
-                    zw_pane_merge.move_pane_to_page(
+            )),
+            on_get_tree: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                #[upgrade_or] None,
+                move |page| zw.tree_for_page(page)
+            )),
+            on_adopt_tree: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |page, tree| zw.adopt_tree_page(page, tree)
+            )),
+            on_merge_tab: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |target_page, src_view, src_page, src_tree| {
+                    zw.merge_tab_into_page(
                         target_page,
                         &src_view,
                         &src_page,
                         &src_tree,
-                        leaf_id,
                         None,
                         DropZone::Right,
                     );
-                },
+                }
+            )),
+            on_drop_pane_new_tab: Rc::new(
+                glib::clone!(
+                    #[weak(rename_to = zw)] self,
+                    move |src_view, src_page, src_tree, leaf_id, idx| {
+                        zw.drop_pane_to_new_tab(
+                            &src_view,
+                            &src_page,
+                            &src_tree,
+                            leaf_id,
+                            idx,
+                        );
+                    }
+                ),
             ),
-            on_focus_pane_in_page: Rc::new(move |page, leaf_id| {
-                zw_focus_pane.tab_view.set_selected_page(page);
-                if let Some(tree) = zw_focus_pane.tree_for_page(page) {
-                    tree.focus_leaf_id(leaf_id);
-                }
-            }),
-            on_pop_out_pane_in_page: Rc::new(move |page, leaf_id| {
-                if let Some(tree) = zw_pop_pane.tree_for_page(page) {
-                    let pos = zw_pop_pane.tab_view.page_position(page) + 1;
-                    zw_pop_pane.drop_pane_to_new_tab(
-                        &zw_pop_pane.tab_view,
-                        page,
-                        &tree,
-                        leaf_id,
-                        pos,
-                    );
-                }
-            }),
-            on_close_pane_in_page: Rc::new(move |page, leaf_id| {
-                if let Some(tree) = zw_close_pane.tree_for_page(page) {
-                    if tree.close_leaf_id(leaf_id) {
-                        zw_close_pane.tab_view.close_page(page);
+            on_drop_pane_merge: Rc::new(
+                glib::clone!(
+                    #[weak(rename_to = zw)] self,
+                    move |target_page, src_view, src_page, src_tree, leaf_id| {
+                        zw.move_pane_to_page(
+                            target_page,
+                            &src_view,
+                            &src_page,
+                            &src_tree,
+                            leaf_id,
+                            None,
+                            DropZone::Right,
+                        );
+                    }
+                ),
+            ),
+            on_focus_pane_in_page: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |page, leaf_id| {
+                    zw.tab_view.set_selected_page(page);
+                    if let Some(tree) = zw.tree_for_page(page) {
+                        tree.focus_leaf_id(leaf_id);
                     }
                 }
-            }),
+            )),
+            on_pop_out_pane_in_page: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |page, leaf_id| {
+                    if let Some(tree) = zw.tree_for_page(page) {
+                        let pos = zw.tab_view.page_position(page) + 1;
+                        zw.drop_pane_to_new_tab(
+                            &zw.tab_view,
+                            page,
+                            &tree,
+                            leaf_id,
+                            pos,
+                        );
+                    }
+                }
+            )),
+            on_close_pane_in_page: Rc::new(glib::clone!(
+                #[weak(rename_to = zw)] self,
+                move |page, leaf_id| {
+                    if let Some(tree) = zw.tree_for_page(page) {
+                        if tree.close_leaf_id(leaf_id) {
+                            zw.tab_view.close_page(page);
+                        }
+                    }
+                }
+            )),
         });
 
-        let zw = self.clone();
-        self.tab_view.connect_selected_page_notify(move |tv| {
-            if let Some(page) = tv.selected_page() {
-                if let Some(tree) = zw.tree_for_page(&page) {
-                    if let Some(pane) = tree.active_pane() {
-                        pane.grab_terminal_focus();
-                        zw.sync_page_visual(&page, &tree);
+        self.tab_view.connect_selected_page_notify(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            move |tv| {
+                if let Some(page) = tv.selected_page() {
+                    if let Some(tree) = zw.tree_for_page(&page) {
+                        if let Some(pane) = tree.active_pane() {
+                            pane.grab_terminal_focus();
+                            zw.sync_page_visual(&page, &tree);
+                        }
                     }
                 }
             }
-        });
+        ));
 
-        let zw = self.clone();
-        self.tab_view.connect_page_attached(move |_, page, _| {
-            if let Some(tree) = zw.tree_for_page(page) {
-                zw.register_tree_page(page, tree);
+        self.tab_view.connect_page_attached(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            move |_, page, _| {
+                if let Some(tree) = zw.tree_for_page(page) {
+                    zw.register_tree_page(page, tree);
+                }
             }
-        });
+        ));
 
-        let zw = self.clone();
-        self.tab_view.connect_close_page(move |tv, page| {
-            let key = page.child().as_ptr() as usize;
-            let tree = zw.trees.borrow_mut().remove(&key);
-            tv.close_page_finish(page, true);
-            if let Some(tree) = tree {
-                tree.shutdown();
+        self.tab_view.connect_close_page(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |tv, page| {
+                let key = page.child().as_ptr() as usize;
+                let tree = zw.trees.borrow_mut().remove(&key);
+                tv.close_page_finish(page, true);
+                if let Some(tree) = tree {
+                    tree.shutdown();
+                }
+                if tv.n_pages() == 0 {
+                    zw.window.close();
+                }
+                glib::Propagation::Stop
             }
-            if tv.n_pages() == 0 {
-                zw.window.close();
-            }
-            glib::Propagation::Stop
-        });
+        ));
 
-        let zw = self.clone();
-        self.tab_view.connect_page_detached(move |tv, page, _| {
-            let key = page.child().as_ptr() as usize;
-            zw.trees.borrow_mut().remove(&key);
-            if tv.n_pages() == 0 {
-                zw.window.close();
+        self.tab_view.connect_page_detached(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            move |tv, page, _| {
+                let key = page.child().as_ptr() as usize;
+                zw.trees.borrow_mut().remove(&key);
+                if tv.n_pages() == 0 {
+                    zw.window.close();
+                }
             }
-        });
+        ));
     }
 
     /// The visible panes' real positions, as shares of the viewport. Uses
@@ -1399,7 +1432,7 @@ impl ZenWindow {
     }
 
     fn wire_viewport_drop(
-        &self,
+        self: &Rc<Self>,
         viewport_overlay: &gtk4::Overlay,
         drop_overlay: &gtk4::DrawingArea,
     ) {
@@ -1494,63 +1527,66 @@ impl ZenWindow {
         let rect_cache: RectCache = Rc::new(RefCell::new(None));
 
         let compute = {
-            let zw = self.clone();
             let vo_weak = viewport_overlay.downgrade();
             let cache = Rc::clone(&rect_cache);
-            move |x: f64, y: f64, prev: Option<ViewportDropTarget>| -> Option<ViewportDropTarget> {
-                let vo = vo_weak.upgrade()?;
-                let active_page = zw.tab_view.selected_page()?;
-                let tree = zw.tree_for_page(&active_page)?;
-                // Some(dragged leaf) for a pane already in this tab, Some(None)
-                // for tabs and panes from elsewhere, None for nothing to drop.
-                let dragged = drag::peek_active_drag(|p| match p {
-                    DragPayload::Tab { page, .. } => (*page != active_page).then_some(None),
-                    DragPayload::Pane {
-                        source_tree,
-                        leaf_id,
-                        ..
-                    } => Some((tree.root == source_tree.root).then_some(*leaf_id)),
-                })??;
+            glib::clone!(
+                #[weak(rename_to = zw)] self,
+                #[upgrade_or] None,
+                move |x: f64, y: f64, prev: Option<ViewportDropTarget>| -> Option<ViewportDropTarget> {
+                    let vo = vo_weak.upgrade()?;
+                    let active_page = zw.tab_view.selected_page()?;
+                    let tree = zw.tree_for_page(&active_page)?;
+                    // Some(dragged leaf) for a pane already in this tab, Some(None)
+                    // for tabs and panes from elsewhere, None for nothing to drop.
+                    let dragged = drag::peek_active_drag(|p| match p {
+                        DragPayload::Tab { page, .. } => (*page != active_page).then_some(None),
+                        DragPayload::Pane {
+                            source_tree,
+                            leaf_id,
+                            ..
+                        } => Some((tree.root == source_tree.root).then_some(*leaf_id)),
+                    })??;
 
-                let key: RectCacheKey = (
-                    active_page.as_ptr() as usize,
-                    vo.width(),
-                    vo.height(),
-                    tree.pane_count(),
-                    tree.is_zoomed(),
-                );
-                let rects = {
-                    let mut c = cache.borrow_mut();
-                    match &*c {
-                        Some((k, r)) if *k == key => r.clone(),
-                        _ => {
-                            let r = Self::viewport_rects(&tree, &vo);
-                            *c = Some((key, r.clone()));
-                            r
+                    let key: RectCacheKey = (
+                        active_page.as_ptr() as usize,
+                        vo.width(),
+                        vo.height(),
+                        tree.pane_count(),
+                        tree.is_zoomed(),
+                    );
+                    let rects = {
+                        let mut c = cache.borrow_mut();
+                        match &*c {
+                            Some((k, r)) if *k == key => r.clone(),
+                            _ => {
+                                let r = Self::viewport_rects(&tree, &vo);
+                                *c = Some((key, r.clone()));
+                                r
+                            }
+                        }
+                    };
+                    let (min_pane_w, min_pane_h) = tree
+                        .active_pane()
+                        .map(|p| p.min_drop_size())
+                        .unwrap_or((0.0, 0.0));
+                    let ctx = DropContext {
+                        width: vo.width() as f64,
+                        height: vo.height() as f64,
+                        dragged_leaf_id: dragged,
+                        dock_only: tree.is_zoomed(),
+                        min_pane_w,
+                        min_pane_h,
+                    };
+                    let target = drag::compute_with_hysteresis(&rects, &ctx, x, y, prev)?;
+                    // Don't offer moves that would leave the layout as it is.
+                    if let Some(d) = dragged {
+                        if !tree.move_changes_layout(d, target.leaf_id, target.zone) {
+                            return None;
                         }
                     }
-                };
-                let (min_pane_w, min_pane_h) = tree
-                    .active_pane()
-                    .map(|p| p.min_drop_size())
-                    .unwrap_or((0.0, 0.0));
-                let ctx = DropContext {
-                    width: vo.width() as f64,
-                    height: vo.height() as f64,
-                    dragged_leaf_id: dragged,
-                    dock_only: tree.is_zoomed(),
-                    min_pane_w,
-                    min_pane_h,
-                };
-                let target = drag::compute_with_hysteresis(&rects, &ctx, x, y, prev)?;
-                // Don't offer moves that would leave the layout as it is.
-                if let Some(d) = dragged {
-                    if !tree.move_changes_layout(d, target.leaf_id, target.zone) {
-                        return None;
-                    }
+                    Some(target)
                 }
-                Some(target)
-            }
+            )
         };
         let compute = Rc::new(compute);
 
@@ -1601,38 +1637,41 @@ impl ZenWindow {
             *cache_l.borrow_mut() = None;
         });
 
-        let zw_drop = self.clone();
         let preview_d = Rc::clone(&preview);
         let comp_d = Rc::clone(&compute);
         let show_d = Rc::clone(&show_preview);
         let cache_d = Rc::clone(&rect_cache);
-        drop_target.connect_drop(move |_, val, x, y| {
-            // Apply exactly what the preview showed (same hysteresis), and
-            // work it out before taking the payload: compute peeks at it.
-            let target = comp_d(x, y, preview_d.get());
-            show_d(None);
-            *cache_d.borrow_mut() = None;
-            let Some(pending) = drag::take_dropped(val) else {
-                return false;
-            };
-            let (Some(target), Some(target_page)) = (target, zw_drop.tab_view.selected_page()) else {
-                return true;
-            };
-            // Rearrange once the drag has finished: doing it inside the drop
-            // would destroy the widget the drag started from.
-            let zw = zw_drop.clone();
-            glib::idle_add_local_once(move || {
-                zw.apply_viewport_drop(&target_page, pending, target);
-            });
-            true
-        });
+        drop_target.connect_drop(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            #[upgrade_or] false,
+            move |_, val, x, y| {
+                // Apply exactly what the preview showed (same hysteresis), and
+                // work it out before taking the payload: compute peeks at it.
+                let target = comp_d(x, y, preview_d.get());
+                show_d(None);
+                *cache_d.borrow_mut() = None;
+                let Some(pending) = drag::take_dropped(val) else {
+                    return false;
+                };
+                let (Some(target), Some(target_page)) = (target, zw.tab_view.selected_page()) else {
+                    return true;
+                };
+                // Rearrange once the drag has finished: doing it inside the drop
+                // would destroy the widget the drag started from.
+                let zw = zw.clone();
+                glib::idle_add_local_once(move || {
+                    zw.apply_viewport_drop(&target_page, pending, target);
+                });
+                true
+            }
+        ));
 
         viewport_overlay.add_css_class("zen-drop-host");
         viewport_overlay.add_controller(drop_target);
     }
 
     fn apply_viewport_drop(
-        &self,
+        self: &Rc<Self>,
         target_page: &adw::TabPage,
         pending: DragPayload,
         target: ViewportDropTarget,
@@ -1677,10 +1716,10 @@ impl ZenWindow {
     /// a drop does nothing.
     fn wire_drop_fallbacks(&self, window_content: &gtk4::Overlay) {
         let to_strip = {
-            let topbar = self.topbar.clone();
+            let topbar = self.topbar.downgrade();
             let scroller = self.tab_strip.scroller.clone();
             move |x: f64, y: f64| -> Option<(f64, bool)> {
-                let p = topbar.compute_point(
+                let p = topbar.upgrade()?.compute_point(
                     &scroller,
                     &gtk4::graphene::Point::new(x as f32, y as f32),
                 )?;
@@ -1725,10 +1764,9 @@ impl ZenWindow {
         window_content.add_controller(catch_all);
     }
 
-    fn wire_window_events(&self) {
+    fn wire_window_events(self: &Rc<Self>) {
         drag::watch_window(&self.window);
-        let zw = self.clone();
-        self.window.connect_is_active_notify(move |win| {
+        self.window.connect_is_active_notify(glib::clone!(#[weak(rename_to = zw)] self, move |win| {
             let active = win.is_active();
             zw.tab_strip.set_backdrop(!active);
             if let Some(pane) = zw.active_pane() {
@@ -1737,23 +1775,21 @@ impl ZenWindow {
                     pane.grab_terminal_focus();
                 }
             }
-        });
+        }));
     }
 
-    fn wire_actions(&self) {
-        let add_action = |name: &str, f: Box<dyn Fn()>| {
+    fn wire_actions(self: &Rc<Self>) {
+        let add_action = |name: &str, f: WindowAction| {
             let action = gtk4::gio::SimpleAction::new(name, None);
-            action.connect_activate(move |_, _| f());
+            action.connect_activate(glib::clone!(#[weak(rename_to = zw)] self, move |_, _| f(&zw)));
             self.window.add_action(&action);
         };
 
-        let zw = self.clone();
-        add_action("new-tab", Box::new(move || zw.spawn_tab(None, None)));
+        add_action("new-tab", Box::new(|zw| zw.spawn_tab(None, None)));
 
-        let zw = self.clone();
         add_action(
             "close-tab",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.tab_view.selected_page() {
                     if let Some(tree) = zw.tree_for_page(&p) {
                         if tree.close_active() {
@@ -1766,22 +1802,19 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "split-horizontal",
-            Box::new(move || zw.split_active(SplitOrientation::Horizontal, None)),
+            Box::new(|zw| zw.split_active(SplitOrientation::Horizontal, None)),
         );
 
-        let zw = self.clone();
         add_action(
             "split-vertical",
-            Box::new(move || zw.split_active(SplitOrientation::Vertical, None)),
+            Box::new(|zw| zw.split_active(SplitOrientation::Vertical, None)),
         );
 
-        let zw = self.clone();
         add_action(
             "toggle-zoom",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     let (zoomed, idx, total) = tree.toggle_zoom();
                     if zoomed {
@@ -1797,10 +1830,9 @@ impl ZenWindow {
             ("focus-up", 0, -1),
             ("focus-down", 0, 1),
         ] {
-            let zw = self.clone();
             add_action(
                 name,
-                Box::new(move || {
+                Box::new(move |zw| {
                     if let Some(tree) = zw.active_tree() {
                         tree.focus_direction(dx, dy);
                     }
@@ -1814,10 +1846,9 @@ impl ZenWindow {
             ("resize-up", 0, -1),
             ("resize-down", 0, 1),
         ] {
-            let zw = self.clone();
             add_action(
                 name,
-                Box::new(move || {
+                Box::new(move |zw| {
                     if let Some(tree) = zw.active_tree() {
                         tree.resize_active(dx, dy);
                     }
@@ -1831,10 +1862,9 @@ impl ZenWindow {
             ("swap-up", 0, -1),
             ("swap-down", 0, 1),
         ] {
-            let zw = self.clone();
             add_action(
                 name,
-                Box::new(move || {
+                Box::new(move |zw| {
                     if let Some(tree) = zw.active_tree() {
                         tree.swap_direction(dx, dy);
                     }
@@ -1842,10 +1872,9 @@ impl ZenWindow {
             );
         }
 
-        let zw = self.clone();
         add_action(
             "break-pane-to-tab",
-            Box::new(move || {
+            Box::new(|zw| {
                 let Some(page) = zw.tab_view.selected_page() else {
                     return;
                 };
@@ -1862,10 +1891,9 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "break-pane-to-window",
-            Box::new(move || {
+            Box::new(|zw| {
                 let Some(page) = zw.tab_view.selected_page() else {
                     return;
                 };
@@ -1877,22 +1905,18 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
-        add_action("join-tab-picker", Box::new(move || zw.open_join_tab_picker()));
+        add_action("join-tab-picker", Box::new(|zw| zw.open_join_tab_picker()));
 
-        let zw = self.clone();
         add_action(
             "tile-selected-tabs",
-            Box::new(move || zw.tile_selected_tabs()),
+            Box::new(|zw| zw.tile_selected_tabs()),
         );
 
-        let zw = self.clone();
-        add_action("unsplit-tab", Box::new(move || zw.unsplit_active_tab()));
+        add_action("unsplit-tab", Box::new(|zw| zw.unsplit_active_tab()));
 
-        let zw = self.clone();
         add_action(
             "equalize-splits",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     tree.equalize_ratios();
                     zw.show_hud("Equalized splits".to_string());
@@ -1900,10 +1924,9 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "rotate-split",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     if tree.rotate_active_split() {
                         zw.show_hud("Rotated split".to_string());
@@ -1912,10 +1935,9 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "cycle-layout",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     let mode = tree.cycle_layout();
                     zw.show_hud(format!("Layout · {mode}"));
@@ -1923,10 +1945,9 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "toggle-broadcast",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     let (on, count) = tree.toggle_broadcast();
                     if count <= 1 {
@@ -1940,164 +1961,143 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "move-tab-to-new-window",
-            Box::new(move || zw.move_active_tab_to_new_window()),
+            Box::new(|zw| zw.move_active_tab_to_new_window()),
         );
 
-        let zw = self.clone();
-        add_action("duplicate-tab", Box::new(move || zw.duplicate_active_tab()));
+        add_action("duplicate-tab", Box::new(|zw| zw.duplicate_active_tab()));
 
-        let zw = self.clone();
-        add_action("close-other-tabs", Box::new(move || zw.close_other_tabs()));
+        add_action("close-other-tabs", Box::new(|zw| zw.close_other_tabs()));
 
-        let zw = self.clone();
         add_action(
             "prev-prompt",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.scroll_to_prompt(-1);
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "next-prompt",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.scroll_to_prompt(1);
                 }
             }),
         );
 
-        let zw = self.clone();
-        add_action("command-palette", Box::new(move || zw.open_command_palette()));
+        add_action("command-palette", Box::new(|zw| zw.open_command_palette()));
 
-        let zw = self.clone();
-        add_action("history-search", Box::new(move || zw.open_history_overlay()));
+        add_action("history-search", Box::new(|zw| zw.open_history_overlay()));
 
-        let zw = self.clone();
-        add_action("docker-picker", Box::new(move || zw.open_docker_picker()));
+        add_action("docker-picker", Box::new(|zw| zw.open_docker_picker()));
 
-        let zw = self.clone();
         add_action(
             "find",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     zw.search_pill.open_for_pane(p);
                 }
             }),
         );
 
-        let zw = self.clone();
-        add_action("quick-select", Box::new(move || zw.open_quick_select()));
+        add_action("quick-select", Box::new(|zw| zw.open_quick_select()));
 
-        let zw = self.clone();
         add_action(
             "new-window",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(app) = zw.window.application() {
                     app.activate();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "copy",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.copy_selection();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "paste",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.paste_clipboard();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "copy-all",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.copy_all_scrollback();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "copy-last-output",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.copy_last_output();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "select-last-output",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.select_last_output();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "copy-output-here",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.copy_context_output();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "select-output-here",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.select_context_output();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "select-all",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.select_all();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "clear-scrollback",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.clear_scrollback();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "prev-tab",
-            Box::new(move || {
+            Box::new(|zw| {
                 let n = zw.tab_view.n_pages();
                 if n > 1 {
                     if let Some(p) = zw.tab_view.selected_page() {
@@ -2109,10 +2109,9 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "next-tab",
-            Box::new(move || {
+            Box::new(|zw| {
                 let n = zw.tab_view.n_pages();
                 if n > 1 {
                     if let Some(p) = zw.tab_view.selected_page() {
@@ -2124,38 +2123,34 @@ impl ZenWindow {
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "font-inc",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.adjust_font_size(1.0);
                 }
             }),
         );
-        let zw = self.clone();
         add_action(
             "font-dec",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.adjust_font_size(-1.0);
                 }
             }),
         );
-        let zw = self.clone();
         add_action(
             "font-reset",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
                     p.reset_font_size();
                 }
             }),
         );
 
-        let zw = self.clone();
         add_action(
             "settings",
-            Box::new(move || {
+            Box::new(|zw| {
                 if let Some(cb) = &*zw.on_open_settings.borrow() {
                     cb(zw.window.clone());
                 }
@@ -2163,11 +2158,10 @@ impl ZenWindow {
         );
 
         for i in 1..=9 {
-            let zw = self.clone();
             let name = format!("tab-{i}");
             add_action(
                 &name,
-                Box::new(move || {
+                Box::new(move |zw| {
                     let n = zw.tab_view.n_pages();
                     let target = (i - 1).min(n - 1);
                     if n > 0 {

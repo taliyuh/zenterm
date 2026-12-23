@@ -328,7 +328,6 @@ fn open_card_after(
     *timer.borrow_mut() = Some(src);
 }
 
-#[derive(Clone)]
 pub struct ZenTabStrip {
     pub container: gtk4::Overlay,
     pub scroller: gtk4::ScrolledWindow,
@@ -360,75 +359,8 @@ const AUTOSCROLL_STEP: f64 = 9.0;
 /// the clipping `ScrolledWindow`, so the selected tab's shadow is not cut off.
 const TAB_GAP: i32 = 6;
 
-/// Whether any non-selected tab still has a command whose spinner should
-/// animate (started, and not yet "quiet"). With `draw`, also redraws those.
-fn spinner_needed(
-    tv: &adw::TabView,
-    pills: &Rc<RefCell<Vec<TabPillWidgets>>>,
-    states: &Rc<RefCell<HashMap<usize, TabVisualState>>>,
-    cfg: &Rc<RefCell<TabsConfig>>,
-    draw: bool,
-) -> bool {
-    let selected = tv.selected_page();
-    let quiet = Duration::from_secs(cfg.borrow().quiet_after_min * 60);
-    let delay = Duration::from_millis(cfg.borrow().spinner_delay_ms);
-    let states = states.borrow();
-    let mut needed = false;
-    for pill in pills.borrow().iter() {
-        if selected.as_ref() == Some(&pill.page) {
-            continue;
-        }
-        let key = pill.page.as_ptr() as usize;
-        let Some(started) = states.get(&key).and_then(|v| v.meta.command_started_at) else {
-            continue;
-        };
-        let el = started.elapsed();
-        if el < quiet {
-            needed = true;
-            if draw && el >= delay {
-                pill.status_glyph.queue_draw();
-            }
-        }
-    }
-    needed
-}
-
-/// Starts the 60 ms spinner timer if some background tab is running a
-/// command; the timer stops itself once none is, so an idle window has no
-/// periodic wakeups from the tab strip.
-fn ensure_spinner_tick(
-    tv: &adw::TabView,
-    scroller_weak: glib::WeakRef<gtk4::ScrolledWindow>,
-    pills: &Rc<RefCell<Vec<TabPillWidgets>>>,
-    states: &Rc<RefCell<HashMap<usize, TabVisualState>>>,
-    cfg: &Rc<RefCell<TabsConfig>>,
-    source: &Rc<RefCell<Option<glib::SourceId>>>,
-) {
-    if source.borrow().is_some() || !spinner_needed(tv, pills, states, cfg, false) {
-        return;
-    }
-    let pills_rc = Rc::clone(pills);
-    let states_rc = Rc::clone(states);
-    let tv_weak = tv.downgrade();
-    let cfg_rc = Rc::clone(cfg);
-    let source_rc = Rc::clone(source);
-    let src = glib::timeout_add_local(Duration::from_millis(60), move || {
-        let keep = match (scroller_weak.upgrade(), tv_weak.upgrade()) {
-            (Some(_), Some(tv)) => spinner_needed(&tv, &pills_rc, &states_rc, &cfg_rc, true),
-            _ => false,
-        };
-        if keep {
-            glib::ControlFlow::Continue
-        } else {
-            *source_rc.borrow_mut() = None;
-            glib::ControlFlow::Break
-        }
-    });
-    *source.borrow_mut() = Some(src);
-}
-
 impl ZenTabStrip {
-    pub fn new(tab_view: adw::TabView) -> Self {
+    pub fn new(tab_view: adw::TabView) -> Rc<Self> {
         let container = gtk4::Overlay::new();
         container.set_vexpand(false);
         container.set_hexpand(false);
@@ -469,7 +401,7 @@ impl ZenTabStrip {
         });
         container.add_overlay(&drop_indicator);
 
-        let strip = Self {
+        let strip = Rc::new(Self {
             container,
             scroller,
             row_box,
@@ -487,7 +419,7 @@ impl ZenTabStrip {
             spinner_source: Rc::new(RefCell::new(None)),
             autoscroll: Rc::new(RefCell::new(None)),
             autoscroll_x: Rc::new(Cell::new(0.0)),
-        };
+        });
 
         strip.wire_scroll_and_drop();
         strip.wire_model();
@@ -524,7 +456,7 @@ impl ZenTabStrip {
         }
     }
 
-    pub fn update_page_visual(&self, page: &adw::TabPage, vis: TabVisualState) {
+    pub fn update_page_visual(self: &Rc<Self>, page: &adw::TabPage, vis: TabVisualState) {
         let key = page.as_ptr() as usize;
         self.states.borrow_mut().insert(key, vis);
         self.refresh_all_pills();
@@ -626,29 +558,63 @@ impl ZenTabStrip {
         self.refresh_all_pills();
     }
 
-    fn wire_spinner_tick(&self) {
-        let scroller_weak = self.scroller.downgrade();
-        let pills = Rc::clone(&self.pills);
-        let states = Rc::clone(&self.states);
-        let cfg = Rc::clone(&self.tabs_cfg);
-        let source = Rc::clone(&self.spinner_source);
-        self.tab_view.connect_selected_page_notify(move |tv| {
-            ensure_spinner_tick(tv, scroller_weak.clone(), &pills, &states, &cfg, &source);
-        });
+    fn wire_spinner_tick(self: &Rc<Self>) {
+        self.tab_view.connect_selected_page_notify(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |_| strip.ensure_spinner_tick()
+        ));
     }
 
-    fn ensure_spinner_tick(&self) {
-        ensure_spinner_tick(
-            &self.tab_view,
-            self.scroller.downgrade(),
-            &self.pills,
-            &self.states,
-            &self.tabs_cfg,
-            &self.spinner_source,
-        );
+    /// Whether any non-selected tab still has a command whose spinner should
+    /// animate (started, and not yet "quiet"). With `draw`, also redraws those.
+    fn spinner_needed(&self, draw: bool) -> bool {
+        let selected = self.tab_view.selected_page();
+        let quiet = Duration::from_secs(self.tabs_cfg.borrow().quiet_after_min * 60);
+        let delay = Duration::from_millis(self.tabs_cfg.borrow().spinner_delay_ms);
+        let states = self.states.borrow();
+        let mut needed = false;
+        for pill in self.pills.borrow().iter() {
+            if selected.as_ref() == Some(&pill.page) {
+                continue;
+            }
+            let key = pill.page.as_ptr() as usize;
+            let Some(started) = states.get(&key).and_then(|v| v.meta.command_started_at) else {
+                continue;
+            };
+            let el = started.elapsed();
+            if el < quiet {
+                needed = true;
+                if draw && el >= delay {
+                    pill.status_glyph.queue_draw();
+                }
+            }
+        }
+        needed
     }
 
-    fn wire_scroll_and_drop(&self) {
+    /// Starts the 60 ms spinner timer if some background tab is running a
+    /// command; the timer stops itself once none is, so an idle window has no
+    /// periodic wakeups from the tab strip.
+    fn ensure_spinner_tick(self: &Rc<Self>) {
+        if self.spinner_source.borrow().is_some() || !self.spinner_needed(false) {
+            return;
+        }
+        let src = glib::timeout_add_local(Duration::from_millis(60), glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move || {
+                if strip.spinner_needed(true) {
+                    glib::ControlFlow::Continue
+                } else {
+                    *strip.spinner_source.borrow_mut() = None;
+                    glib::ControlFlow::Break
+                }
+            }
+        ));
+        *self.spinner_source.borrow_mut() = Some(src);
+    }
+
+    fn wire_scroll_and_drop(self: &Rc<Self>) {
         let scroll = gtk4::EventControllerScroll::new(
             gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::HORIZONTAL,
         );
@@ -667,36 +633,40 @@ impl ZenTabStrip {
         self.scroller.add_controller(scroll);
 
         let motion = gtk4::EventControllerMotion::new();
-        let strip_clone = self.clone();
-        motion.connect_leave(move |_| {
-            let strip2 = strip_clone.clone();
+        motion.connect_leave(glib::clone!(#[weak(rename_to = strip)] self, move |_| {
+            let strip2 = strip.clone();
             glib::timeout_add_local_once(Duration::from_millis(300), move || {
                 *strip2.frozen_width.borrow_mut() = None;
                 strip2.relayout_widths();
             });
-        });
+        }));
         self.scroller.add_controller(motion);
 
         let drop_target = drag::new_drop_target();
-        let strip_motion = self.clone();
-        drop_target.connect_motion(move |_, x, _y| {
-            strip_motion.drag_hover_at(x);
-            gtk4::gdk::DragAction::MOVE
-        });
+        drop_target.connect_motion(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] gtk4::gdk::DragAction::empty(),
+            move |_, x, _y| {
+                strip.drag_hover_at(x);
+                gtk4::gdk::DragAction::MOVE
+            }
+        ));
 
-        let strip_leave = self.clone();
-        drop_target.connect_leave(move |_| {
-            strip_leave.clear_drag_hover();
-        });
+        drop_target.connect_leave(glib::clone!(#[weak(rename_to = strip)] self, move |_| {
+            strip.clear_drag_hover();
+        }));
 
-        let strip_clone = self.clone();
-        drop_target.connect_drop(move |_, val, x, _y| strip_clone.drop_at(x, val));
+        drop_target.connect_drop(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] false,
+            move |_, val, x, _y| strip.drop_at(x, val)
+        ));
         self.scroller.add_css_class("zen-drop-host");
         self.scroller.add_controller(drop_target);
     }
 
     /// Shows where a drag hovering at `x` (scroller coordinates) would land.
-    pub fn drag_hover_at(&self, x: f64) {
+    pub fn drag_hover_at(self: &Rc<Self>, x: f64) {
         if drag::peek_active_drag(|_| ()).is_none() {
             self.clear_drag_hover();
             return;
@@ -713,7 +683,7 @@ impl ZenTabStrip {
 
     /// Handles a drop at `x` (scroller coordinates). Returns whether the
     /// value was a zenterm drag this strip took.
-    pub fn drop_at(&self, x: f64, val: &glib::Value) -> bool {
+    pub fn drop_at(self: &Rc<Self>, x: f64, val: &glib::Value) -> bool {
         self.clear_drag_hover();
         // Classify before taking the payload: classification peeks at it.
         let Some(target) = drag::peek_active_drag(|p| self.classify_drop_with_payload(x, Some(p))) else {
@@ -800,7 +770,7 @@ impl ZenTabStrip {
 
     /// Scrolls the strip while a drag hovers near one of its ends, so tabs
     /// scrolled out of view can still be reached.
-    fn update_autoscroll(&self, x: f64) {
+    fn update_autoscroll(self: &Rc<Self>, x: f64) {
         self.autoscroll_x.set(x);
         let hadj = self.scroller.hadjustment();
         let overflows = hadj.upper() - hadj.page_size() > 0.5;
@@ -813,33 +783,36 @@ impl ZenTabStrip {
         if self.autoscroll.borrow().is_some() {
             return;
         }
-        let strip = self.clone();
-        let src = glib::timeout_add_local(Duration::from_millis(16), move || {
-            if drag::peek_active_drag(|_| ()).is_none() {
-                *strip.autoscroll.borrow_mut() = None;
-                return glib::ControlFlow::Break;
+        let src = glib::timeout_add_local(Duration::from_millis(16), glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move || {
+                if drag::peek_active_drag(|_| ()).is_none() {
+                    *strip.autoscroll.borrow_mut() = None;
+                    return glib::ControlFlow::Break;
+                }
+                let x = strip.autoscroll_x.get();
+                let w = strip.scroller.width() as f64;
+                let dir = if x < AUTOSCROLL_EDGE {
+                    -1.0
+                } else if x > w - AUTOSCROLL_EDGE {
+                    1.0
+                } else {
+                    0.0
+                };
+                let hadj = strip.scroller.hadjustment();
+                let max = (hadj.upper() - hadj.page_size()).max(0.0);
+                let next = (hadj.value() + dir * AUTOSCROLL_STEP).clamp(hadj.lower(), max);
+                if dir == 0.0 || (next - hadj.value()).abs() < 0.01 {
+                    *strip.autoscroll.borrow_mut() = None;
+                    return glib::ControlFlow::Break;
+                }
+                hadj.set_value(next);
+                let target = strip.classify_drop(x);
+                strip.apply_drop_feedback(&target);
+                glib::ControlFlow::Continue
             }
-            let x = strip.autoscroll_x.get();
-            let w = strip.scroller.width() as f64;
-            let dir = if x < AUTOSCROLL_EDGE {
-                -1.0
-            } else if x > w - AUTOSCROLL_EDGE {
-                1.0
-            } else {
-                0.0
-            };
-            let hadj = strip.scroller.hadjustment();
-            let max = (hadj.upper() - hadj.page_size()).max(0.0);
-            let next = (hadj.value() + dir * AUTOSCROLL_STEP).clamp(hadj.lower(), max);
-            if dir == 0.0 || (next - hadj.value()).abs() < 0.01 {
-                *strip.autoscroll.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            }
-            hadj.set_value(next);
-            let target = strip.classify_drop(x);
-            strip.apply_drop_feedback(&target);
-            glib::ControlFlow::Continue
-        });
+        ));
         *self.autoscroll.borrow_mut() = Some(src);
     }
 
@@ -1014,38 +987,45 @@ impl ZenTabStrip {
         DropStripTarget::InsertAt { idx, bar_x }
     }
 
-    fn wire_model(&self) {
-        let strip_clone = self.clone();
-        self.tab_view.connect_page_attached(move |_, _, _| {
-            strip_clone.rebuild();
-        });
+    fn wire_model(self: &Rc<Self>) {
+        self.tab_view.connect_page_attached(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |_, _, _| {
+                strip.rebuild();
+            }
+        ));
 
-        let strip_clone = self.clone();
-        self.tab_view.connect_page_detached(move |_, page, _| {
-            let key = page.as_ptr() as usize;
-            strip_clone.states.borrow_mut().remove(&key);
-            strip_clone.multi_selected.borrow_mut().remove(&key);
-            strip_clone.rebuild();
-        });
+        self.tab_view.connect_page_detached(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |_, page, _| {
+                let key = page.as_ptr() as usize;
+                strip.states.borrow_mut().remove(&key);
+                strip.multi_selected.borrow_mut().remove(&key);
+                strip.rebuild();
+            }
+        ));
 
-        let strip_clone = self.clone();
-        self.tab_view.connect_page_reordered(move |_, _, _| {
-            strip_clone.rebuild();
-        });
+        self.tab_view.connect_page_reordered(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |_, _, _| {
+                strip.rebuild();
+            }
+        ));
 
-        let strip_clone = self.clone();
-        self.tab_view.connect_selected_page_notify(move |_| {
-            strip_clone.sync_selected();
-            strip_clone.reveal_selected();
-        });
+        self.tab_view.connect_selected_page_notify(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |_| {
+                strip.sync_selected();
+                strip.reveal_selected();
+            }
+        ));
 
-        let strip_clone = self.clone();
-        self.scroller.connect_map(move |_| {
-            let strip_idle = strip_clone.clone();
+        self.scroller.connect_map(glib::clone!(#[weak(rename_to = strip)] self, move |_| {
+            let strip_idle = strip.clone();
             glib::idle_add_local_once(move || {
                 strip_idle.relayout_widths();
             });
-        });
+        }));
 
         self.rebuild();
     }
@@ -1074,46 +1054,49 @@ impl ZenTabStrip {
 
     /// Scrolls the strip just far enough to show the selected tab, once it
     /// has been laid out. A drag scrolls the strip itself: leave it alone.
-    fn reveal_selected(&self) {
-        let strip = self.clone();
+    fn reveal_selected(self: &Rc<Self>) {
         let frames = Cell::new(0u8);
-        self.scroller.add_tick_callback(move |_, _| {
-            if drag::peek_active_drag(|_| ()).is_some() {
-                return glib::ControlFlow::Break;
-            }
-            let bounds = strip.tab_view.selected_page().and_then(|sel| {
-                let pills = strip.pills.borrow();
-                // A tab not laid out yet reports a small box at a bogus x.
-                let pill = pills.iter().find(|p| p.page == sel && p.button.width() > 0)?;
-                pill.button.compute_bounds(&strip.row_box)
-            });
-            let Some(b) = bounds else {
-                // Not laid out yet: retry for a few frames, then give up.
-                frames.set(frames.get() + 1);
-                return if frames.get() < 10 {
-                    glib::ControlFlow::Continue
-                } else {
-                    glib::ControlFlow::Break
+        self.scroller.add_tick_callback(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move |_, _| {
+                if drag::peek_active_drag(|_| ()).is_some() {
+                    return glib::ControlFlow::Break;
+                }
+                let bounds = strip.tab_view.selected_page().and_then(|sel| {
+                    let pills = strip.pills.borrow();
+                    // A tab not laid out yet reports a small box at a bogus x.
+                    let pill = pills.iter().find(|p| p.page == sel && p.button.width() > 0)?;
+                    pill.button.compute_bounds(&strip.row_box)
+                });
+                let Some(b) = bounds else {
+                    // Not laid out yet: retry for a few frames, then give up.
+                    frames.set(frames.get() + 1);
+                    return if frames.get() < 10 {
+                        glib::ControlFlow::Continue
+                    } else {
+                        glib::ControlFlow::Break
+                    };
                 };
-            };
-            let hadj = strip.scroller.hadjustment();
-            let pad_x = TAB_GAP as f64;
-            let (left, right) = (
-                (b.x() as f64 - pad_x).max(0.0),
-                b.x() as f64 + b.width() as f64 + pad_x,
-            );
-            let max = (hadj.upper() - hadj.page_size()).max(hadj.lower());
-            // A tab wider than the strip shows its start.
-            let next = hadj
-                .value()
-                .clamp((right - hadj.page_size()).min(left), left)
-                .clamp(hadj.lower(), max);
-            hadj.set_value(next);
-            glib::ControlFlow::Break
-        });
+                let hadj = strip.scroller.hadjustment();
+                let pad_x = TAB_GAP as f64;
+                let (left, right) = (
+                    (b.x() as f64 - pad_x).max(0.0),
+                    b.x() as f64 + b.width() as f64 + pad_x,
+                );
+                let max = (hadj.upper() - hadj.page_size()).max(hadj.lower());
+                // A tab wider than the strip shows its start.
+                let next = hadj
+                    .value()
+                    .clamp((right - hadj.page_size()).min(left), left)
+                    .clamp(hadj.lower(), max);
+                hadj.set_value(next);
+                glib::ControlFlow::Break
+            }
+        ));
     }
 
-    fn rebuild(&self) {
+    fn rebuild(self: &Rc<Self>) {
         while let Some(child) = self.row_box.first_child() {
             self.row_box.remove(&child);
         }
@@ -1130,7 +1113,7 @@ impl ZenTabStrip {
         self.relayout_widths();
     }
 
-    fn build_pill(&self, page: &adw::TabPage) -> TabPillWidgets {
+    fn build_pill(self: &Rc<Self>, page: &adw::TabPage) -> TabPillWidgets {
         let button = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         button.add_css_class("zen-tab");
         button.set_valign(gtk4::Align::Center);
@@ -1421,20 +1404,18 @@ impl ZenTabStrip {
         button.add_controller(motion);
 
         // Close button click freezes width like a browser
-        let strip_clone = self.clone();
         let page_clone = page.clone();
         let btn_weak = button.downgrade();
-        close_btn.connect_clicked(move |_| {
+        close_btn.connect_clicked(glib::clone!(#[weak(rename_to = strip)] self, move |_| {
             if let Some(b) = btn_weak.upgrade() {
-                *strip_clone.frozen_width.borrow_mut() = Some(b.width().max(144));
+                *strip.frozen_width.borrow_mut() = Some(b.width().max(144));
             }
-            strip_clone.tab_view.close_page(&page_clone);
-        });
+            strip.tab_view.close_page(&page_clone);
+        }));
 
         // Left click selects (with Ctrl/Shift multi-select); double-click triggers inline rename
         let left_click = gtk4::GestureClick::new();
         left_click.set_button(1);
-        let strip_click = self.clone();
         let tv_clone = self.tab_view.clone();
         let page_clone = page.clone();
         let stack_weak = title_stack.downgrade();
@@ -1442,74 +1423,77 @@ impl ZenTabStrip {
         let lbl_weak = title_lbl.downgrade();
         let pop_weak = hover_popover.downgrade();
         let timer_press = Rc::clone(&hover_timer);
-        left_click.connect_pressed(move |gesture, n_press, _, _| {
-            // A card opening under a pressed button would end a drag before it starts.
-            if let Some(timer) = timer_press.take() {
-                timer.remove();
-            }
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
-            }
-            let state = gesture.current_event_state();
-            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-            let key = page_clone.as_ptr() as usize;
+        left_click.connect_pressed(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |gesture, n_press, _, _| {
+                // A card opening under a pressed button would end a drag before it starts.
+                if let Some(timer) = timer_press.take() {
+                    timer.remove();
+                }
+                if let Some(p) = pop_weak.upgrade() {
+                    p.popdown();
+                }
+                let state = gesture.current_event_state();
+                let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                let key = page_clone.as_ptr() as usize;
 
-            if ctrl {
-                let mut multi = strip_click.multi_selected.borrow_mut();
-                if multi.is_empty() {
-                    if let Some(cur) = tv_clone.selected_page() {
-                        multi.insert(cur.as_ptr() as usize);
+                if ctrl {
+                    let mut multi = strip.multi_selected.borrow_mut();
+                    if multi.is_empty() {
+                        if let Some(cur) = tv_clone.selected_page() {
+                            multi.insert(cur.as_ptr() as usize);
+                        }
+                    }
+                    if multi.contains(&key) {
+                        multi.remove(&key);
+                    } else {
+                        multi.insert(key);
+                    }
+                    drop(multi);
+                    strip.sync_selected();
+                    return;
+                }
+
+                if shift {
+                    let anchor = tv_clone
+                        .selected_page()
+                        .map(|p| tv_clone.page_position(&p))
+                        .unwrap_or(0);
+                    let target = tv_clone.page_position(&page_clone);
+                    let (lo, hi) = if anchor <= target {
+                        (anchor, target)
+                    } else {
+                        (target, anchor)
+                    };
+                    {
+                        let mut multi = strip.multi_selected.borrow_mut();
+                        multi.clear();
+                        for idx in lo..=hi {
+                            let pg = tv_clone.nth_page(idx);
+                            multi.insert(pg.as_ptr() as usize);
+                        }
+                    }
+                    strip.sync_selected();
+                    return;
+                }
+
+                strip.clear_multi_selection();
+                tv_clone.set_selected_page(&page_clone);
+                if n_press == 2 {
+                    // Otherwise the title bar maximizes the window as well.
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    if let (Some(st), Some(en), Some(lb)) =
+                        (stack_weak.upgrade(), entry_weak.upgrade(), lbl_weak.upgrade())
+                    {
+                        en.set_text(&lb.text());
+                        st.set_visible_child_name("rename");
+                        en.grab_focus();
+                        en.select_region(0, -1);
                     }
                 }
-                if multi.contains(&key) {
-                    multi.remove(&key);
-                } else {
-                    multi.insert(key);
-                }
-                drop(multi);
-                strip_click.sync_selected();
-                return;
             }
-
-            if shift {
-                let anchor = tv_clone
-                    .selected_page()
-                    .map(|p| tv_clone.page_position(&p))
-                    .unwrap_or(0);
-                let target = tv_clone.page_position(&page_clone);
-                let (lo, hi) = if anchor <= target {
-                    (anchor, target)
-                } else {
-                    (target, anchor)
-                };
-                {
-                    let mut multi = strip_click.multi_selected.borrow_mut();
-                    multi.clear();
-                    for idx in lo..=hi {
-                        let pg = tv_clone.nth_page(idx);
-                        multi.insert(pg.as_ptr() as usize);
-                    }
-                }
-                strip_click.sync_selected();
-                return;
-            }
-
-            strip_click.clear_multi_selection();
-            tv_clone.set_selected_page(&page_clone);
-            if n_press == 2 {
-                // Otherwise the title bar maximizes the window as well.
-                gesture.set_state(gtk4::EventSequenceState::Claimed);
-                if let (Some(st), Some(en), Some(lb)) =
-                    (stack_weak.upgrade(), entry_weak.upgrade(), lbl_weak.upgrade())
-                {
-                    en.set_text(&lb.text());
-                    st.set_visible_child_name("rename");
-                    en.grab_focus();
-                    en.select_region(0, -1);
-                }
-            }
-        });
+        ));
         button.add_controller(left_click);
 
         // Local tab actions for right-click context menu
@@ -1542,75 +1526,77 @@ impl ZenTabStrip {
         // Right-click context menu on tab pill
         let right_click = gtk4::GestureClick::new();
         right_click.set_button(3);
-        let strip_rc = self.clone();
         let pg_rc = page.clone();
         let btn_rc = button.downgrade();
         let pop_rc = hover_popover.downgrade();
-        right_click.connect_pressed(move |gesture, _, x, y| {
-            // Otherwise the title bar opens the window menu as well.
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
-            if let Some(p) = pop_rc.upgrade() {
-                p.popdown();
-            }
-            let Some(btn) = btn_rc.upgrade() else {
-                return;
-            };
-            let key = pg_rc.as_ptr() as usize;
-            let in_multi = strip_rc.multi_selected.borrow().contains(&key);
-            if !in_multi {
-                strip_rc.clear_multi_selection();
-                strip_rc.tab_view.set_selected_page(&pg_rc);
-            }
+        right_click.connect_pressed(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            move |gesture, _, x, y| {
+                // Otherwise the title bar opens the window menu as well.
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(p) = pop_rc.upgrade() {
+                    p.popdown();
+                }
+                let Some(btn) = btn_rc.upgrade() else {
+                    return;
+                };
+                let key = pg_rc.as_ptr() as usize;
+                let in_multi = strip.multi_selected.borrow().contains(&key);
+                if !in_multi {
+                    strip.clear_multi_selection();
+                    strip.tab_view.set_selected_page(&pg_rc);
+                }
 
-            let n_pages = strip_rc.tab_view.n_pages();
-            let multi_count = strip_rc.multi_selected.borrow().len();
-            let pane_count = strip_rc
-                .states
-                .borrow()
-                .get(&key)
-                .map(|v| v.pane_count)
-                .unwrap_or(1);
+                let n_pages = strip.tab_view.n_pages();
+                let multi_count = strip.multi_selected.borrow().len();
+                let pane_count = strip
+                    .states
+                    .borrow()
+                    .get(&key)
+                    .map(|v| v.pane_count)
+                    .unwrap_or(1);
 
-            let menu = gtk4::gio::Menu::new();
-            let sec_tile = gtk4::gio::Menu::new();
-            if multi_count >= 2 {
-                sec_tile.append(
-                    Some(&format!("Tile {multi_count} Selected Tabs")),
-                    Some("win.tile-selected-tabs"),
-                );
-            } else if n_pages > 1 {
-                sec_tile.append(Some("Split with Next Tab"), Some("win.tile-selected-tabs"));
-            }
-            if n_pages > 1 {
-                sec_tile.append(
-                    Some("Move Tab to New Window"),
-                    Some("win.move-tab-to-new-window"),
-                );
-            }
-            if sec_tile.n_items() > 0 {
-                menu.append_section(None, &sec_tile);
-            }
+                let menu = gtk4::gio::Menu::new();
+                let sec_tile = gtk4::gio::Menu::new();
+                if multi_count >= 2 {
+                    sec_tile.append(
+                        Some(&format!("Tile {multi_count} Selected Tabs")),
+                        Some("win.tile-selected-tabs"),
+                    );
+                } else if n_pages > 1 {
+                    sec_tile.append(Some("Split with Next Tab"), Some("win.tile-selected-tabs"));
+                }
+                if n_pages > 1 {
+                    sec_tile.append(
+                        Some("Move Tab to New Window"),
+                        Some("win.move-tab-to-new-window"),
+                    );
+                }
+                if sec_tile.n_items() > 0 {
+                    menu.append_section(None, &sec_tile);
+                }
 
-            if pane_count >= 2 {
-                let sec_split = gtk4::gio::Menu::new();
-                sec_split.append(Some("Unsplit into Separate Tabs"), Some("win.unsplit-tab"));
-                sec_split.append(Some("Cycle Split Layout"), Some("win.cycle-layout"));
-                sec_split.append(Some("Equalize Splits"), Some("win.equalize-splits"));
-                sec_split.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
-                menu.append_section(None, &sec_split);
-            }
+                if pane_count >= 2 {
+                    let sec_split = gtk4::gio::Menu::new();
+                    sec_split.append(Some("Unsplit into Separate Tabs"), Some("win.unsplit-tab"));
+                    sec_split.append(Some("Cycle Split Layout"), Some("win.cycle-layout"));
+                    sec_split.append(Some("Equalize Splits"), Some("win.equalize-splits"));
+                    sec_split.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
+                    menu.append_section(None, &sec_split);
+                }
 
-            let sec_tab = gtk4::gio::Menu::new();
-            sec_tab.append(Some("Rename Tab"), Some("tab.rename"));
-            sec_tab.append(Some("Duplicate Tab"), Some("win.duplicate-tab"));
-            if n_pages > 1 {
-                sec_tab.append(Some("Close Other Tabs"), Some("win.close-other-tabs"));
-            }
-            sec_tab.append(Some("Close Tab"), Some("tab.close"));
-            menu.append_section(None, &sec_tab);
+                let sec_tab = gtk4::gio::Menu::new();
+                sec_tab.append(Some("Rename Tab"), Some("tab.rename"));
+                sec_tab.append(Some("Duplicate Tab"), Some("win.duplicate-tab"));
+                if n_pages > 1 {
+                    sec_tab.append(Some("Close Other Tabs"), Some("win.close-other-tabs"));
+                }
+                sec_tab.append(Some("Close Tab"), Some("tab.close"));
+                menu.append_section(None, &sec_tab);
 
-            crate::overlays::show_context_menu(&btn, &menu, x, y);
-        });
+                crate::overlays::show_context_menu(&btn, &menu, x, y);
+            }
+        ));
         button.add_controller(right_click);
 
         // Middle-click closes tab
@@ -1625,17 +1611,16 @@ impl ZenTabStrip {
 
         // Inline rename commit/cancel
         let stack_weak = title_stack.downgrade();
-        let strip_clone = self.clone();
         let page_clone = page.clone();
-        rename_entry.connect_activate(move |entry| {
+        rename_entry.connect_activate(glib::clone!(#[weak(rename_to = strip)] self, move |entry| {
             let text = entry.text().to_string();
             if let Some(st) = stack_weak.upgrade() {
                 st.set_visible_child_name("label");
             }
-            if let Some(cb) = &*strip_clone.callbacks.borrow() {
+            if let Some(cb) = &*strip.callbacks.borrow() {
                 (cb.on_rename)(page_clone.clone(), Some(text));
-            }
-        });
+            };
+        }));
 
         let key_ctrl = gtk4::EventControllerKey::new();
         let stack_weak = title_stack.downgrade();
@@ -1653,28 +1638,31 @@ impl ZenTabStrip {
         // Drag to reorder, merge into split, or tear out
         let drag_source = gtk4::DragSource::new();
         drag_source.set_actions(gtk4::gdk::DragAction::MOVE);
-        let strip_clone = self.clone();
         let page_clone = page.clone();
         let btn_weak = button.downgrade();
         let active_drag_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
         let active_drag_prep = Rc::clone(&active_drag_id);
-        drag_source.connect_prepare(move |src, _, _| {
-            let tree = strip_clone
-                .callbacks
-                .borrow()
-                .as_ref()
-                .and_then(|cb| (cb.on_get_tree)(&page_clone))?;
-            let (id, content) = drag::register_drag(DragPayload::Tab {
-                source_view: strip_clone.tab_view.clone(),
-                page: page_clone.clone(),
-                tree,
-            });
-            active_drag_prep.set(Some(id));
-            // DragSource doesn't claim the press, so the title bar's window
-            // handle would start moving the window from the same motion.
-            src.set_state(gtk4::EventSequenceState::Claimed);
-            Some(content)
-        });
+        drag_source.connect_prepare(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] None,
+            move |src, _, _| {
+                let tree = strip
+                    .callbacks
+                    .borrow()
+                    .as_ref()
+                    .and_then(|cb| (cb.on_get_tree)(&page_clone))?;
+                let (id, content) = drag::register_drag(DragPayload::Tab {
+                    source_view: strip.tab_view.clone(),
+                    page: page_clone.clone(),
+                    tree,
+                });
+                active_drag_prep.set(Some(id));
+                // DragSource doesn't claim the press, so the title bar's window
+                // handle would start moving the window from the same motion.
+                src.set_state(gtk4::EventSequenceState::Claimed);
+                Some(content)
+            }
+        ));
         drag_source.connect_drag_begin(move |src, _| {
             if let Some(b) = btn_weak.upgrade() {
                 // A still image: it survives the tab strip rebuilding mid-drag.
@@ -1682,24 +1670,27 @@ impl ZenTabStrip {
                 src.set_icon(Some(&paintable), b.width() / 2, b.height() / 2);
             }
         });
-        let strip_clone = self.clone();
         let page_clone = page.clone();
-        drag_source.connect_drag_cancel(move |src, _, reason| {
-            let Some(cb) = strip_clone.callbacks.borrow().clone() else {
-                return false;
-            };
-            if strip_clone.tab_view.n_pages() <= 1 {
-                return false;
-            }
-            let (view, page) = (strip_clone.tab_view.clone(), page_clone.clone());
-            drag::released_outside(src, reason, move || {
-                if view.n_pages() > 1 && drag::view_has_page(&view, &page) {
-                    if let Some(tree) = (cb.on_get_tree)(&page) {
-                        (cb.on_detach_to_new_window)(view, page, tree);
-                    }
+        drag_source.connect_drag_cancel(glib::clone!(
+            #[weak(rename_to = strip)] self,
+            #[upgrade_or] false,
+            move |src, _, reason| {
+                let Some(cb) = strip.callbacks.borrow().clone() else {
+                    return false;
+                };
+                if strip.tab_view.n_pages() <= 1 {
+                    return false;
                 }
-            })
-        });
+                let (view, page) = (strip.tab_view.clone(), page_clone.clone());
+                drag::released_outside(src, reason, move || {
+                    if view.n_pages() > 1 && drag::view_has_page(&view, &page) {
+                        if let Some(tree) = (cb.on_get_tree)(&page) {
+                            (cb.on_detach_to_new_window)(view, page, tree);
+                        }
+                    }
+                })
+            }
+        ));
         let active_drag_end = Rc::clone(&active_drag_id);
         drag_source.connect_drag_end(move |_, _, _| {
             if let Some(id) = active_drag_end.take() {

@@ -138,7 +138,6 @@ pub struct PaletteItem {
     pub action: Rc<dyn Fn()>,
 }
 
-#[derive(Clone)]
 pub struct CommandPalette {
     pub scrim: gtk4::Box,
     sheet: gtk4::Box,
@@ -153,7 +152,7 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
-    pub fn new(overlay: &gtk4::Overlay) -> Self {
+    pub fn new(overlay: &gtk4::Overlay) -> Rc<Self> {
         let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         scrim.add_css_class("zen-scrim");
         scrim.set_hexpand(true);
@@ -216,7 +215,7 @@ impl CommandPalette {
 
         overlay.add_overlay(&scrim);
 
-        let pal = Self {
+        let pal = Rc::new(Self {
             scrim,
             sheet,
             entry,
@@ -227,7 +226,7 @@ impl CommandPalette {
             selected_idx: Rc::new(RefCell::new(0)),
             last_pointer: Rc::new(RefCell::new(POINTER_UNKNOWN)),
             on_close: Rc::new(RefCell::new(None)),
-        };
+        });
 
         pal.wire_events();
         pal
@@ -237,7 +236,7 @@ impl CommandPalette {
         *self.on_close.borrow_mut() = Some(Box::new(cb));
     }
 
-    pub fn open(&self, items: Vec<PaletteItem>, window_width: i32) {
+    pub fn open(self: &Rc<Self>, items: Vec<PaletteItem>, window_width: i32) {
         let w = ((window_width as f64) * 0.6).clamp(480.0, 680.0).round() as i32;
         self.sheet.set_size_request(w, -1);
         *self.last_pointer.borrow_mut() = POINTER_UNKNOWN;
@@ -254,6 +253,9 @@ impl CommandPalette {
             return;
         }
         self.scrim.set_visible(false);
+        // The items hold tabs, which may be closed before the next use.
+        self.items.borrow_mut().clear();
+        self.filtered.borrow_mut().clear();
         if let Some(cb) = &*self.on_close.borrow() {
             cb();
         }
@@ -263,55 +265,55 @@ impl CommandPalette {
         self.scrim.is_visible()
     }
 
-    fn wire_events(&self) {
-        let pal = self.clone();
-        self.entry.connect_changed(move |_| {
+    fn wire_events(self: &Rc<Self>) {
+        self.entry.connect_changed(glib::clone!(#[weak(rename_to = pal)] self, move |_| {
             *pal.selected_idx.borrow_mut() = 0;
             pal.refilter();
-        });
+        }));
 
-        let pal = self.clone();
-        self.entry.connect_activate(move |_| {
+        self.entry.connect_activate(glib::clone!(#[weak(rename_to = pal)] self, move |_| {
             pal.activate_selected();
-        });
+        }));
 
         let key = gtk4::EventControllerKey::new();
-        let pal = self.clone();
-        key.connect_key_pressed(move |_, keyval, _, _| {
-            let count = pal.filtered.borrow().len();
-            match keyval {
-                gtk4::gdk::Key::Escape => {
-                    pal.close();
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Down => {
-                    if count > 0 {
-                        let mut idx = pal.selected_idx.borrow_mut();
-                        *idx = (*idx + 1) % count;
-                        drop(idx);
-                        pal.update_selection_classes();
+        key.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = pal)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, _| {
+                let count = pal.filtered.borrow().len();
+                match keyval {
+                    gtk4::gdk::Key::Escape => {
+                        pal.close();
+                        glib::Propagation::Stop
                     }
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Up => {
-                    if count > 0 {
-                        let mut idx = pal.selected_idx.borrow_mut();
-                        *idx = if *idx == 0 { count - 1 } else { *idx - 1 };
-                        drop(idx);
-                        pal.update_selection_classes();
+                    gtk4::gdk::Key::Down => {
+                        if count > 0 {
+                            let mut idx = pal.selected_idx.borrow_mut();
+                            *idx = (*idx + 1) % count;
+                            drop(idx);
+                            pal.update_selection_classes();
+                        }
+                        glib::Propagation::Stop
                     }
-                    glib::Propagation::Stop
+                    gtk4::gdk::Key::Up => {
+                        if count > 0 {
+                            let mut idx = pal.selected_idx.borrow_mut();
+                            *idx = if *idx == 0 { count - 1 } else { *idx - 1 };
+                            drop(idx);
+                            pal.update_selection_classes();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
-                _ => glib::Propagation::Proceed,
             }
-        });
+        ));
         self.entry.add_controller(key);
 
         // Clicking scrim outside sheet closes palette
         let click = gtk4::GestureClick::new();
-        let pal = self.clone();
         let sheet_weak = self.sheet.downgrade();
-        click.connect_pressed(move |_, _, x, y| {
+        click.connect_pressed(glib::clone!(#[weak(rename_to = pal)] self, move |_, _, x, y| {
             if let Some(s) = sheet_weak.upgrade() {
                 if let Some(bounds) = s.compute_bounds(&pal.scrim) {
                     if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
@@ -319,7 +321,7 @@ impl CommandPalette {
                     }
                 }
             }
-        });
+        }));
         self.scrim.add_controller(click);
     }
 
@@ -336,7 +338,7 @@ impl CommandPalette {
         }
     }
 
-    fn refilter(&self) {
+    fn refilter(self: &Rc<Self>) {
         let raw = self.entry.text().to_string();
         let trimmed = raw.trim_start();
         let (prefix_filter, query) = if let Some(rest) = trimmed.strip_prefix('>') {
@@ -392,7 +394,7 @@ impl CommandPalette {
         self.rebuild_rows();
     }
 
-    fn rebuild_rows(&self) {
+    fn rebuild_rows(self: &Rc<Self>) {
         clear_rows(&self.list_box);
 
         let filtered = self.filtered.borrow();
@@ -431,21 +433,19 @@ impl CommandPalette {
 
             // Mouse hover selects only on actual pointer movement
             let motion = gtk4::EventControllerMotion::new();
-            let pal = self.clone();
-            motion.connect_motion(move |ctrl, x, y| {
+            motion.connect_motion(glib::clone!(#[weak(rename_to = pal)] self, move |ctrl, x, y| {
                 if pointer_moved(&pal.last_pointer, ctrl, &pal.sheet, x, y) {
                     *pal.selected_idx.borrow_mut() = idx;
                     pal.update_selection_classes();
                 }
-            });
+            }));
             row.add_controller(motion);
 
             let click = gtk4::GestureClick::new();
-            let pal = self.clone();
-            click.connect_pressed(move |_, _, _, _| {
+            click.connect_pressed(glib::clone!(#[weak(rename_to = pal)] self, move |_, _, _, _| {
                 *pal.selected_idx.borrow_mut() = idx;
                 pal.activate_selected();
-            });
+            }));
             row.add_controller(click);
 
             self.list_box.append(&row);
@@ -468,7 +468,6 @@ enum EngineFilter {
     Podman,
 }
 
-#[derive(Clone)]
 pub struct DockerPicker {
     pub scrim: gtk4::Box,
     sheet: gtk4::Box,
@@ -487,7 +486,7 @@ pub struct DockerPicker {
 }
 
 impl DockerPicker {
-    pub fn new(overlay: &gtk4::Overlay) -> Self {
+    pub fn new(overlay: &gtk4::Overlay) -> Rc<Self> {
         let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         scrim.add_css_class("zen-scrim");
         scrim.set_hexpand(true);
@@ -555,7 +554,7 @@ impl DockerPicker {
         scrim.append(&holder);
         overlay.add_overlay(&scrim);
 
-        let dp = Self {
+        let dp = Rc::new(Self {
             scrim,
             sheet,
             entry,
@@ -570,7 +569,7 @@ impl DockerPicker {
             error_msg: Rc::new(RefCell::new(None)),
             on_attach: Rc::new(RefCell::new(None)),
             on_close: Rc::new(RefCell::new(None)),
-        };
+        });
 
         dp.wire_events();
         dp
@@ -589,7 +588,7 @@ impl DockerPicker {
         self.scrim.is_visible()
     }
 
-    pub fn open(&self) {
+    pub fn open(self: &Rc<Self>) {
         self.entry.set_text("");
         *self.selected_idx.borrow_mut() = 0;
         *self.error_msg.borrow_mut() = None;
@@ -604,28 +603,31 @@ impl DockerPicker {
             let _ = tx.send(list_containers());
         });
 
-        let dp = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
-            if !dp.is_open() {
-                return glib::ControlFlow::Break;
+        glib::timeout_add_local(std::time::Duration::from_millis(30), glib::clone!(
+            #[weak(rename_to = dp)] self,
+            #[upgrade_or] glib::ControlFlow::Break,
+            move || {
+                if !dp.is_open() {
+                    return glib::ControlFlow::Break;
+                }
+                if let Ok((items, errs)) = rx.try_recv() {
+                    *dp.containers.borrow_mut() = items;
+                    let err_str = errs.into_iter().next().map(|(eng, e)| match e {
+                        ContainerListError::PermissionDenied(m) => {
+                            format!("{} permission denied: {m}", eng.cli_name())
+                        }
+                        ContainerListError::CommandFailed(m) => {
+                            format!("{} failed: {m}", eng.cli_name())
+                        }
+                        ContainerListError::NotInstalled => String::new(),
+                    });
+                    *dp.error_msg.borrow_mut() = err_str.filter(|s| !s.is_empty());
+                    dp.refilter();
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
             }
-            if let Ok((items, errs)) = rx.try_recv() {
-                *dp.containers.borrow_mut() = items;
-                let err_str = errs.into_iter().next().map(|(eng, e)| match e {
-                    ContainerListError::PermissionDenied(m) => {
-                        format!("{} permission denied: {m}", eng.cli_name())
-                    }
-                    ContainerListError::CommandFailed(m) => {
-                        format!("{} failed: {m}", eng.cli_name())
-                    }
-                    ContainerListError::NotInstalled => String::new(),
-                });
-                *dp.error_msg.borrow_mut() = err_str.filter(|s| !s.is_empty());
-                dp.refilter();
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
-        });
+        ));
     }
 
     pub fn close(&self) {
@@ -647,7 +649,7 @@ impl DockerPicker {
         self.list_box.append(&lbl);
     }
 
-    fn set_filter(&self, f: EngineFilter) {
+    fn set_filter(self: &Rc<Self>, f: EngineFilter) {
         *self.filter.borrow_mut() = f;
         for (b, target) in [
             (&self.pill_all, EngineFilter::All),
@@ -664,75 +666,84 @@ impl DockerPicker {
         self.refilter();
     }
 
-    fn wire_events(&self) {
-        let dp = self.clone();
-        self.pill_all.connect_clicked(move |_| dp.set_filter(EngineFilter::All));
-        let dp = self.clone();
-        self.pill_docker.connect_clicked(move |_| dp.set_filter(EngineFilter::Docker));
-        let dp = self.clone();
-        self.pill_podman.connect_clicked(move |_| dp.set_filter(EngineFilter::Podman));
+    fn wire_events(self: &Rc<Self>) {
+        self.pill_all.connect_clicked(glib::clone!(
+            #[weak(rename_to = dp)] self,
+            move |_| dp.set_filter(EngineFilter::All)
+        ));
+        self.pill_docker.connect_clicked(glib::clone!(
+            #[weak(rename_to = dp)] self,
+            move |_| dp.set_filter(EngineFilter::Docker)
+        ));
+        self.pill_podman.connect_clicked(glib::clone!(
+            #[weak(rename_to = dp)] self,
+            move |_| dp.set_filter(EngineFilter::Podman)
+        ));
 
-        let dp = self.clone();
-        self.entry.connect_changed(move |_| {
+        self.entry.connect_changed(glib::clone!(#[weak(rename_to = dp)] self, move |_| {
             *dp.selected_idx.borrow_mut() = 0;
             dp.refilter();
-        });
+        }));
 
         // The entry handles a plain Enter itself, before the key handler below.
-        let dp = self.clone();
-        self.entry.connect_activate(move |_| dp.activate_selected(false, false));
+        self.entry.connect_activate(glib::clone!(
+            #[weak(rename_to = dp)] self,
+            move |_| dp.activate_selected(false, false)
+        ));
 
         let key = gtk4::EventControllerKey::new();
-        let dp = self.clone();
-        key.connect_key_pressed(move |_, keyval, _, state| {
-            let count = dp.filtered.borrow().len();
-            match keyval {
-                gtk4::gdk::Key::Escape => {
-                    dp.close();
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Tab => {
-                    let next = match *dp.filter.borrow() {
-                        EngineFilter::All => EngineFilter::Docker,
-                        EngineFilter::Docker => EngineFilter::Podman,
-                        EngineFilter::Podman => EngineFilter::All,
-                    };
-                    dp.set_filter(next);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Down => {
-                    if count > 0 {
-                        let mut i = dp.selected_idx.borrow_mut();
-                        *i = (*i + 1) % count;
-                        drop(i);
-                        dp.update_selection();
+        key.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = dp)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, state| {
+                let count = dp.filtered.borrow().len();
+                match keyval {
+                    gtk4::gdk::Key::Escape => {
+                        dp.close();
+                        glib::Propagation::Stop
                     }
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Up => {
-                    if count > 0 {
-                        let mut i = dp.selected_idx.borrow_mut();
-                        *i = if *i == 0 { count - 1 } else { *i - 1 };
-                        drop(i);
-                        dp.update_selection();
+                    gtk4::gdk::Key::Tab => {
+                        let next = match *dp.filter.borrow() {
+                            EngineFilter::All => EngineFilter::Docker,
+                            EngineFilter::Docker => EngineFilter::Podman,
+                            EngineFilter::Podman => EngineFilter::All,
+                        };
+                        dp.set_filter(next);
+                        glib::Propagation::Stop
                     }
-                    glib::Propagation::Stop
+                    gtk4::gdk::Key::Down => {
+                        if count > 0 {
+                            let mut i = dp.selected_idx.borrow_mut();
+                            *i = (*i + 1) % count;
+                            drop(i);
+                            dp.update_selection();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Up => {
+                        if count > 0 {
+                            let mut i = dp.selected_idx.borrow_mut();
+                            *i = if *i == 0 { count - 1 } else { *i - 1 };
+                            drop(i);
+                            dp.update_selection();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+                        let as_split = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                        let as_root = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                        dp.activate_selected(as_split, as_root);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
-                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
-                    let as_split = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-                    let as_root = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                    dp.activate_selected(as_split, as_root);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
             }
-        });
+        ));
         self.entry.add_controller(key);
 
         let click = gtk4::GestureClick::new();
-        let dp = self.clone();
         let sheet_weak = self.sheet.downgrade();
-        click.connect_pressed(move |_, _, x, y| {
+        click.connect_pressed(glib::clone!(#[weak(rename_to = dp)] self, move |_, _, x, y| {
             if let Some(s) = sheet_weak.upgrade() {
                 if let Some(bounds) = s.compute_bounds(&dp.scrim) {
                     if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
@@ -740,7 +751,7 @@ impl DockerPicker {
                     }
                 }
             }
-        });
+        }));
         self.scrim.add_controller(click);
     }
 
@@ -755,7 +766,7 @@ impl DockerPicker {
         }
     }
 
-    fn refilter(&self) {
+    fn refilter(self: &Rc<Self>) {
         let q = self.entry.text().to_string().to_ascii_lowercase();
         let f = *self.filter.borrow();
         let items: Vec<ContainerInfo> = self
@@ -778,7 +789,7 @@ impl DockerPicker {
         self.rebuild_rows();
     }
 
-    fn rebuild_rows(&self) {
+    fn rebuild_rows(self: &Rc<Self>) {
         clear_rows(&self.list_box);
 
         if let Some(err) = self.error_msg.borrow().as_ref() {
@@ -854,15 +865,14 @@ impl DockerPicker {
             row.append(&eng_lbl);
 
             let click = gtk4::GestureClick::new();
-            let dp = self.clone();
-            click.connect_pressed(move |g, _, _, _| {
+            click.connect_pressed(glib::clone!(#[weak(rename_to = dp)] self, move |g, _, _, _| {
                 let mods = g.current_event_state();
                 *dp.selected_idx.borrow_mut() = idx;
                 dp.activate_selected(
                     mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK),
                     mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK),
                 );
-            });
+            }));
             row.add_controller(click);
 
             self.list_box.append(&row);
@@ -883,7 +893,6 @@ pub fn container_spawn_command(info: &ContainerInfo, as_root: bool) -> (PathBuf,
 // Per-Pane Floating Search Pill (Ctrl+Shift+F)
 // ============================================================================
 
-#[derive(Clone)]
 pub struct SearchPill {
     pub container: gtk4::Box,
     entry: gtk4::Entry,
@@ -902,7 +911,7 @@ pub struct SearchPill {
 }
 
 impl SearchPill {
-    pub fn new(overlay: &gtk4::Overlay) -> Self {
+    pub fn new(overlay: &gtk4::Overlay) -> Rc<Self> {
         let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         container.add_css_class("zen-search-pill");
         container.set_halign(gtk4::Align::End);
@@ -963,7 +972,7 @@ impl SearchPill {
 
         overlay.add_overlay(&container);
 
-        let sp = Self {
+        let sp = Rc::new(Self {
             container,
             entry,
             counter_lbl,
@@ -978,7 +987,7 @@ impl SearchPill {
             match_count: Rc::new(RefCell::new(0)),
             current_idx: Rc::new(RefCell::new(0)),
             on_close: Rc::new(RefCell::new(None)),
-        };
+        });
 
         sp.place_over_target(overlay);
         sp.wire_events(prev_btn, next_btn, close_btn);
@@ -1015,29 +1024,31 @@ impl SearchPill {
 
     /// Follows the searched pane: moves the pill when the pane is resized and
     /// closes the search when the pane is no longer shown in this window.
-    fn watch_target(&self, pane: &ZenPane) {
+    fn watch_target(self: &Rc<Self>, pane: &ZenPane) {
         let container = self.container.downgrade();
         let resized = pane.gl_area.connect_resize(move |_, _, _| {
             if let Some(overlay) = container.upgrade().and_then(|c| c.parent()) {
                 overlay.queue_allocate();
             }
         });
-        let sp = self.clone();
-        let unmapped = pane.gl_area.connect_unmap(move |area| {
-            // Rearranging panes also unmaps them, but only for a moment.
-            let sp = sp.clone();
-            let area = area.clone();
-            glib::idle_add_local_once(move || {
-                let still_target = sp
-                    .target_pane
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|p| p.gl_area == area);
-                if still_target && (!area.is_mapped() || area.root() != sp.container.root()) {
-                    sp.close();
-                }
-            });
-        });
+        let unmapped = pane.gl_area.connect_unmap(glib::clone!(
+            #[weak(rename_to = sp)] self,
+            move |area| {
+                // Rearranging panes also unmaps them, but only for a moment.
+                let sp = sp.clone();
+                let area = area.clone();
+                glib::idle_add_local_once(move || {
+                    let still_target = sp
+                        .target_pane
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| p.gl_area == area);
+                    if still_target && (!area.is_mapped() || area.root() != sp.container.root()) {
+                        sp.close();
+                    }
+                });
+            }
+        ));
         self.target_watch.borrow_mut().extend([resized, unmapped]);
     }
 
@@ -1055,7 +1066,7 @@ impl SearchPill {
         *self.on_close.borrow_mut() = Some(Box::new(cb));
     }
 
-    pub fn open_for_pane(&self, pane: ZenPane) {
+    pub fn open_for_pane(self: &Rc<Self>, pane: ZenPane) {
         self.release_target();
         *self.target_pane.borrow_mut() = Some(pane.clone());
         self.watch_target(&pane);
@@ -1088,9 +1099,8 @@ impl SearchPill {
         }
     }
 
-    fn wire_events(&self, prev_btn: gtk4::Button, next_btn: gtk4::Button, close_btn: gtk4::Button) {
-        let sp = self.clone();
-        self.entry.connect_changed(move |_| {
+    fn wire_events(self: &Rc<Self>, prev_btn: gtk4::Button, next_btn: gtk4::Button, close_btn: gtk4::Button) {
+        self.entry.connect_changed(glib::clone!(#[weak(rename_to = sp)] self, move |_| {
             // Debounce search-as-you-type: scanning the whole scrollback on
             // every keystroke is wasted work while the user is still typing.
             SEARCH_DEBOUNCE.with(|d| {
@@ -1104,60 +1114,56 @@ impl SearchPill {
                 sp2.run_search(true);
             });
             SEARCH_DEBOUNCE.with(|d| d.set(Some(src)));
-        });
+        }));
 
-        let sp = self.clone();
-        self.entry.connect_activate(move |_| sp.step(1));
+        self.entry.connect_activate(glib::clone!(#[weak(rename_to = sp)] self, move |_| sp.step(1)));
 
-        let sp = self.clone();
-        self.case_btn.connect_clicked(move |b| {
+        self.case_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |b| {
             let mut v = sp.case_sensitive.borrow_mut();
             *v = !*v;
             if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
             drop(v);
             sp.run_search(true);
-        });
+        }));
 
-        let sp = self.clone();
-        self.regex_btn.connect_clicked(move |b| {
+        self.regex_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |b| {
             let mut v = sp.regex_mode.borrow_mut();
             *v = !*v;
             if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
             drop(v);
             sp.run_search(true);
-        });
+        }));
 
-        let sp = self.clone();
-        self.word_btn.connect_clicked(move |b| {
+        self.word_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |b| {
             let mut v = sp.whole_word.borrow_mut();
             *v = !*v;
             if *v { b.add_css_class("active"); } else { b.remove_css_class("active"); }
             drop(v);
             sp.run_search(true);
-        });
+        }));
 
-        let sp = self.clone();
-        prev_btn.connect_clicked(move |_| sp.step(-1));
-        let sp = self.clone();
-        next_btn.connect_clicked(move |_| sp.step(1));
-        let sp = self.clone();
-        close_btn.connect_clicked(move |_| sp.close());
+        prev_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |_| sp.step(-1)));
+        next_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |_| sp.step(1)));
+        close_btn.connect_clicked(glib::clone!(#[weak(rename_to = sp)] self, move |_| sp.close()));
 
         let key = gtk4::EventControllerKey::new();
-        let sp = self.clone();
-        key.connect_key_pressed(move |_, keyval, _, state| {
-            if keyval == gtk4::gdk::Key::Escape {
-                sp.close();
-                return glib::Propagation::Stop;
+        key.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = sp)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, state| {
+                if keyval == gtk4::gdk::Key::Escape {
+                    sp.close();
+                    return glib::Propagation::Stop;
+                }
+                if (keyval == gtk4::gdk::Key::Return || keyval == gtk4::gdk::Key::KP_Enter)
+                    && state.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+                {
+                    sp.step(-1);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
             }
-            if (keyval == gtk4::gdk::Key::Return || keyval == gtk4::gdk::Key::KP_Enter)
-                && state.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
-            {
-                sp.step(-1);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
+        ));
         self.entry.add_controller(key);
     }
 
@@ -1222,7 +1228,6 @@ impl SearchPill {
 // Safe Paste Guard
 // ============================================================================
 
-#[derive(Clone)]
 pub struct PasteGuardSheet {
     pub scrim: gtk4::Box,
     title_lbl: gtk4::Label,
@@ -1241,7 +1246,7 @@ pub struct PasteGuardSheet {
 }
 
 impl PasteGuardSheet {
-    pub fn new(overlay: &gtk4::Overlay) -> Self {
+    pub fn new(overlay: &gtk4::Overlay) -> Rc<Self> {
         let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         scrim.add_css_class("zen-scrim");
         scrim.set_hexpand(true);
@@ -1322,7 +1327,7 @@ impl PasteGuardSheet {
         scrim.append(&holder);
         overlay.add_overlay(&scrim);
 
-        let pg = Self {
+        let pg = Rc::new(Self {
             scrim,
             title_lbl,
             subtitle_lbl,
@@ -1337,7 +1342,7 @@ impl PasteGuardSheet {
             raw_text: Rc::new(RefCell::new(String::new())),
             target_pane: Rc::new(RefCell::new(None)),
             on_close: Rc::new(RefCell::new(None)),
-        };
+        });
 
         pg.wire_events(cancel_btn);
         pg
@@ -1446,44 +1451,47 @@ impl PasteGuardSheet {
         }
     }
 
-    fn wire_events(&self, cancel_btn: gtk4::Button) {
-        let pg = self.clone();
-        cancel_btn.connect_clicked(move |_| pg.close());
+    fn wire_events(self: &Rc<Self>, cancel_btn: gtk4::Button) {
+        cancel_btn.connect_clicked(glib::clone!(#[weak(rename_to = pg)] self, move |_| pg.close()));
 
-        let pg = self.clone();
-        self.paste_sanitized_btn.connect_clicked(move |_| {
-            let sanitized = TerminalSession::sanitize_paste(
-                &pg.raw_text.borrow(),
-                pg.chk_strip_ctrl.is_active(),
-                pg.chk_join_lines.is_active(),
-                pg.chk_strip_nl.is_active(),
-            );
-            let pane = pg.target_pane.borrow().clone();
-            pg.close();
-            if let Some(p) = pane {
-                p.write_paste_text(&sanitized);
+        self.paste_sanitized_btn.connect_clicked(glib::clone!(
+            #[weak(rename_to = pg)] self,
+            move |_| {
+                let sanitized = TerminalSession::sanitize_paste(
+                    &pg.raw_text.borrow(),
+                    pg.chk_strip_ctrl.is_active(),
+                    pg.chk_join_lines.is_active(),
+                    pg.chk_strip_nl.is_active(),
+                );
+                let pane = pg.target_pane.borrow().clone();
+                pg.close();
+                if let Some(p) = pane {
+                    p.write_paste_text(&sanitized);
+                }
             }
-        });
+        ));
 
-        let pg = self.clone();
-        self.paste_raw_btn.connect_clicked(move |_| {
+        self.paste_raw_btn.connect_clicked(glib::clone!(#[weak(rename_to = pg)] self, move |_| {
             let raw = pg.raw_text.borrow().clone();
             let pane = pg.target_pane.borrow().clone();
             pg.close();
             if let Some(p) = pane {
                 p.write_paste_text(&raw);
             }
-        });
+        }));
 
         let key = gtk4::EventControllerKey::new();
-        let pg = self.clone();
-        key.connect_key_pressed(move |_, keyval, _, _| {
-            if keyval == gtk4::gdk::Key::Escape {
-                pg.close();
-                return glib::Propagation::Stop;
+        key.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = pg)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, _| {
+                if keyval == gtk4::gdk::Key::Escape {
+                    pg.close();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
             }
-            glib::Propagation::Proceed
-        });
+        ));
         self.scrim.add_controller(key);
     }
 }
@@ -1642,7 +1650,6 @@ struct HistoryRow {
     age: gtk4::Label,
 }
 
-#[derive(Clone)]
 pub struct HistoryOverlay {
     pub scrim: gtk4::Box,
     sheet: gtk4::Box,
@@ -1662,7 +1669,7 @@ pub struct HistoryOverlay {
 }
 
 impl HistoryOverlay {
-    pub fn new(overlay: &gtk4::Overlay) -> Self {
+    pub fn new(overlay: &gtk4::Overlay) -> Rc<Self> {
         let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         scrim.add_css_class("zen-scrim");
         scrim.set_hexpand(true);
@@ -1735,7 +1742,7 @@ impl HistoryOverlay {
 
         overlay.add_overlay(&scrim);
 
-        let h = Self {
+        let h = Rc::new(Self {
             scrim,
             sheet,
             entry,
@@ -1750,7 +1757,7 @@ impl HistoryOverlay {
             selected_idx: Rc::new(RefCell::new(0)),
             last_pointer: Rc::new(RefCell::new(POINTER_UNKNOWN)),
             on_close: Rc::new(RefCell::new(None)),
-        };
+        });
 
         h.wire_events();
         h
@@ -1765,7 +1772,7 @@ impl HistoryOverlay {
     }
 
     /// Opens a search for what is typed in `pane` so far.
-    pub fn open(&self, pane: ZenPane, window_width: i32) {
+    pub fn open(self: &Rc<Self>, pane: ZenPane, window_width: i32) {
         let w = ((window_width as f64) * 0.66).clamp(520.0, 760.0).round() as i32;
         self.sheet.set_size_request(w, -1);
         *self.last_pointer.borrow_mut() = POINTER_UNKNOWN;
@@ -1792,7 +1799,7 @@ impl HistoryOverlay {
         }
     }
 
-    fn toggle_scope(&self) {
+    fn toggle_scope(self: &Rc<Self>) {
         let mut cur = self.cwd_only.borrow_mut();
         *cur = !*cur;
         drop(cur);
@@ -1811,75 +1818,77 @@ impl HistoryOverlay {
         }
     }
 
-    fn wire_events(&self) {
-        let h = self.clone();
-        self.entry.connect_changed(move |_| {
+    fn wire_events(self: &Rc<Self>) {
+        self.entry.connect_changed(glib::clone!(#[weak(rename_to = h)] self, move |_| {
             *h.selected_idx.borrow_mut() = 0;
             h.refilter();
-        });
+        }));
 
         // The entry handles a plain Enter itself, before the key handler below.
-        let h = self.clone();
-        self.entry.connect_activate(move |_| h.activate_selected(false));
+        self.entry.connect_activate(glib::clone!(
+            #[weak(rename_to = h)] self,
+            move |_| h.activate_selected(false)
+        ));
 
-        let h = self.clone();
-        self.scope_btn.connect_clicked(move |_| {
+        self.scope_btn.connect_clicked(glib::clone!(#[weak(rename_to = h)] self, move |_| {
             h.toggle_scope();
             h.entry.grab_focus();
-        });
+        }));
 
         let key = gtk4::EventControllerKey::new();
-        let h = self.clone();
-        key.connect_key_pressed(move |_, keyval, _, state| {
-            let count = h.hits.borrow().len();
-            let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-            match keyval {
-                gtk4::gdk::Key::Escape => {
-                    h.close();
-                    glib::Propagation::Stop
+        key.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = h)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, keyval, _, state| {
+                let count = h.hits.borrow().len();
+                let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+                let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                match keyval {
+                    gtk4::gdk::Key::Escape => {
+                        h.close();
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Tab | gtk4::gdk::Key::ISO_Left_Tab => {
+                        h.toggle_scope();
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter if shift => {
+                        h.activate_selected(true);
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Down => {
+                        h.move_selection(1, count);
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::Up => {
+                        h.move_selection(-1, count);
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::n | gtk4::gdk::Key::N | gtk4::gdk::Key::j | gtk4::gdk::Key::J
+                        if ctrl =>
+                    {
+                        h.move_selection(1, count);
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::p | gtk4::gdk::Key::P | gtk4::gdk::Key::k | gtk4::gdk::Key::K
+                        if ctrl =>
+                    {
+                        h.move_selection(-1, count);
+                        glib::Propagation::Stop
+                    }
+                    gtk4::gdk::Key::r | gtk4::gdk::Key::R if ctrl => {
+                        h.move_selection(1, count);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
-                gtk4::gdk::Key::Tab | gtk4::gdk::Key::ISO_Left_Tab => {
-                    h.toggle_scope();
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter if shift => {
-                    h.activate_selected(true);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Down => {
-                    h.move_selection(1, count);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::Up => {
-                    h.move_selection(-1, count);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::n | gtk4::gdk::Key::N | gtk4::gdk::Key::j | gtk4::gdk::Key::J
-                    if ctrl =>
-                {
-                    h.move_selection(1, count);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::p | gtk4::gdk::Key::P | gtk4::gdk::Key::k | gtk4::gdk::Key::K
-                    if ctrl =>
-                {
-                    h.move_selection(-1, count);
-                    glib::Propagation::Stop
-                }
-                gtk4::gdk::Key::r | gtk4::gdk::Key::R if ctrl => {
-                    h.move_selection(1, count);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
             }
-        });
+        ));
         self.entry.add_controller(key);
 
         let click = gtk4::GestureClick::new();
         let sheet_weak = self.sheet.downgrade();
-        let h = self.clone();
-        click.connect_pressed(move |_, _, x, y| {
+        click.connect_pressed(glib::clone!(#[weak(rename_to = h)] self, move |_, _, x, y| {
             if let Some(s) = sheet_weak.upgrade() {
                 if let Some(bounds) = s.compute_bounds(&h.scrim) {
                     if !bounds.contains_point(&gtk4::graphene::Point::new(x as f32, y as f32)) {
@@ -1887,7 +1896,7 @@ impl HistoryOverlay {
                     }
                 }
             }
-        });
+        }));
         self.scrim.add_controller(click);
     }
 
@@ -1916,7 +1925,7 @@ impl HistoryOverlay {
         }
     }
 
-    fn refilter(&self) {
+    fn refilter(self: &Rc<Self>) {
         let Some(pane) = self.target_pane.borrow().clone() else {
             return;
         };
@@ -1925,7 +1934,7 @@ impl HistoryOverlay {
         self.fill_rows();
     }
 
-    fn fill_rows(&self) {
+    fn fill_rows(self: &Rc<Self>) {
         let hits = self.hits.borrow();
         let mut rows = self.rows.borrow_mut();
         while rows.len() < hits.len() {
@@ -1954,7 +1963,7 @@ impl HistoryOverlay {
         self.scroller.vadjustment().set_value(0.0);
     }
 
-    fn new_row(&self, idx: usize) -> HistoryRow {
+    fn new_row(self: &Rc<Self>, idx: usize) -> HistoryRow {
         let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         root.add_css_class("zen-palette-row");
 
@@ -1977,24 +1986,22 @@ impl HistoryOverlay {
         }
 
         let motion = gtk4::EventControllerMotion::new();
-        let h = self.clone();
-        motion.connect_motion(move |ctrl, x, y| {
+        motion.connect_motion(glib::clone!(#[weak(rename_to = h)] self, move |ctrl, x, y| {
             if pointer_moved(&h.last_pointer, ctrl, &h.sheet, x, y) {
                 *h.selected_idx.borrow_mut() = idx;
                 h.update_selection_classes();
             }
-        });
+        }));
         root.add_controller(motion);
 
         let click = gtk4::GestureClick::new();
-        let h = self.clone();
-        click.connect_pressed(move |g, _, _, _| {
+        click.connect_pressed(glib::clone!(#[weak(rename_to = h)] self, move |g, _, _, _| {
             let shift = g
                 .current_event_state()
                 .contains(gtk4::gdk::ModifierType::SHIFT_MASK);
             *h.selected_idx.borrow_mut() = idx;
             h.activate_selected(shift);
-        });
+        }));
         root.add_controller(click);
 
         HistoryRow { root, dot, command, exit, cwd, age }
