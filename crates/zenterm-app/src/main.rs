@@ -4,6 +4,7 @@ mod gl_loader;
 mod history;
 mod overlays;
 mod pane;
+mod renderer;
 mod safe_triangle;
 mod session_store;
 mod settings;
@@ -13,5 +14,6 @@ mod term_area;
 mod window;
 
 fn main() -> gtk4::glib::ExitCode {
+    renderer::pick();
     app::run()
 }

@@ -15,16 +15,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
-    #[test]
-    fn pty_spawns_and_captures_output() {
-        let cfg = PtySpawnConfig {
-            program: PathBuf::from("/bin/echo"),
-            args: vec!["hello_zenterm".to_string()],
-            cwd: None,
-            cols: 80,
-            rows: 24,
-            env: Default::default(),
-        };
+    fn output_of(cfg: PtySpawnConfig) -> String {
         let pty = PtyHandle::spawn(cfg, || {}).expect("spawn pty");
         let mut collected = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -35,8 +26,39 @@ mod tests {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
-        let text = String::from_utf8_lossy(&collected);
+        String::from_utf8_lossy(&collected).into_owned()
+    }
+
+    #[test]
+    fn pty_spawns_and_captures_output() {
+        let cfg = PtySpawnConfig {
+            program: PathBuf::from("/bin/echo"),
+            args: vec!["hello_zenterm".to_string()],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+        let text = output_of(cfg);
         assert!(text.contains("hello_zenterm"), "got output: {text:?}");
+    }
+
+    #[test]
+    fn a_program_does_not_inherit_removed_variables() {
+        // Cargo sets this for tests, so without removing it the shell has it.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let cfg = PtySpawnConfig {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_string(), "echo [${CARGO_PKG_NAME-unset}]".to_string()],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            env: Default::default(),
+            env_remove: vec!["CARGO_PKG_NAME".to_string()],
+        };
+        let text = output_of(cfg);
+        assert!(text.contains("[unset]"), "got output: {text:?}");
     }
 
     #[test]
@@ -48,6 +70,7 @@ mod tests {
             cols: 80,
             rows: 24,
             env: Default::default(),
+            env_remove: Vec::new(),
         };
         let mut pty = PtyHandle::spawn(cfg, || {}).expect("spawn pty");
         let proc_dir = PathBuf::from(format!("/proc/{}", pty.child_pid()));

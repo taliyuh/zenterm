@@ -1,9 +1,10 @@
 //! `GLArea` that doesn't leak its picture.
 //!
-//! GTK (seen in 4.22) shares each frame of a `GLArea` with the renderer as a
-//! dmabuf. If the area is taken out of its window while such a frame is still
-//! in use, GTK copies the frame into main memory and then loses the copy: a
-//! few MiB for every pane, each time a tab is split, rearranged or closed.
+//! With Vulkan (see `renderer.rs`), GTK (seen in 4.22) shares each frame of a
+//! `GLArea` with the renderer as a dmabuf. If the area is taken out of its
+//! window while such a frame is still in use, GTK copies the frame into main
+//! memory and then loses the copy: a few MiB for every pane, each time a tab is
+//! split, rearranged or closed.
 //! Giving the frames back first avoids both the copy and the leak.
 
 use gtk4::prelude::*;

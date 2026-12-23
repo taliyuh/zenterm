@@ -926,10 +926,7 @@ impl ZenWindow {
                                 let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
                                 let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
                                 if ctrl {
-                                    let _ = gtk4::gio::AppInfo::launch_default_for_uri(
-                                        &matched.text,
-                                        gtk4::gio::AppLaunchContext::NONE,
-                                    );
+                                    crate::renderer::open_uri(&matched.text);
                                 } else {
                                     if let Some(d) = gtk4::gdk::Display::default() {
                                         d.clipboard().set_text(&matched.text);

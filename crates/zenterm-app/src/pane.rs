@@ -338,10 +338,12 @@ impl ZenPane {
                 cols,
                 rows,
                 env: Default::default(),
+                env_remove: Vec::new(),
             }
         } else {
             PtySpawnConfig::shell_default(cols, rows, cwd.clone())
         };
+        spawn_cfg.env_remove.extend(crate::renderer::own_var().map(String::from));
 
         if config.terminal.auto_shell_integration {
             apply_shell_integration(&mut spawn_cfg);
@@ -1882,10 +1884,7 @@ impl ZenPane {
             if ctrl && n_press == 1 {
                 let uri = state_rc.borrow().terminal.lock_ui().session.hyperlink_at(col, row);
                 if let Some(uri) = uri {
-                    let _ = gtk4::gio::AppInfo::launch_default_for_uri(
-                        &uri,
-                        gtk4::gio::AppLaunchContext::NONE,
-                    );
+                    crate::renderer::open_uri(&uri);
                     return;
                 }
             }

@@ -25,6 +25,8 @@ pub struct PtySpawnConfig {
     pub cols: u16,
     pub rows: u16,
     pub env: BTreeMap<String, String>,
+    /// Variables of this process that the program must not inherit.
+    pub env_remove: Vec<String>,
 }
 
 impl PtySpawnConfig {
@@ -40,6 +42,7 @@ impl PtySpawnConfig {
             cols,
             rows,
             env: BTreeMap::new(),
+            env_remove: Vec::new(),
         }
     }
 }
@@ -458,6 +461,9 @@ fn spawn_pty_child(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Child)> 
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "zenterm");
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    for k in &config.env_remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in &config.env {
         cmd.env(k, v);
     }
