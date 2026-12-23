@@ -1498,6 +1498,8 @@ impl ZenTabStrip {
             strip_click.clear_multi_selection();
             tv_clone.set_selected_page(&page_clone);
             if n_press == 2 {
+                // Otherwise the title bar maximizes the window as well.
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
                 if let (Some(st), Some(en), Some(lb)) =
                     (stack_weak.upgrade(), entry_weak.upgrade(), lbl_weak.upgrade())
                 {

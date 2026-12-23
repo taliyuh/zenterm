@@ -233,7 +233,9 @@ impl ZenWindow {
         let plus_right = gtk4::GestureClick::new();
         plus_right.set_button(3);
         let zw_plus = zw.clone();
-        plus_right.connect_pressed(move |_, _, _, _| {
+        plus_right.connect_pressed(move |gesture, _, _, _| {
+            // Otherwise the title bar opens the window menu as well.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
             zw_plus.open_docker_picker();
         });
         new_tab_btn.add_controller(plus_right);

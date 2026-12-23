@@ -678,6 +678,10 @@ impl DockerPicker {
             dp.refilter();
         });
 
+        // The entry handles a plain Enter itself, before the key handler below.
+        let dp = self.clone();
+        self.entry.connect_activate(move |_| dp.activate_selected(false, false));
+
         let key = gtk4::EventControllerKey::new();
         let dp = self.clone();
         key.connect_key_pressed(move |_, keyval, _, state| {
