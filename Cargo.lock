@@ -2123,6 +2123,7 @@ dependencies = [
  "rustybuzz",
  "swash",
  "tracing",
+ "unicode-width",
  "zenterm-config",
  "zenterm-vt",
 ]

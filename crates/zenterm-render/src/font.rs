@@ -14,6 +14,7 @@ use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::FontRef;
+use unicode_width::UnicodeWidthChar;
 use zenterm_config::FontConfig;
 use zenterm_vt::{CellSnapshot, RenderSnapshot};
 
@@ -1056,7 +1057,12 @@ impl FontEngine {
     ) {
         let weight = self.active_weight(bold);
         let primary = if bold { self.bold_idx } else { self.regular_idx };
+        let mut next_col = start_col;
         for (i, ch) in label.chars().enumerate() {
+            let cols = char_cols(ch);
+            // A combining mark goes onto the character before it.
+            let col = if cols == 0 { next_col.saturating_sub(1) } else { next_col };
+            next_col += cols;
             if ch == ' ' {
                 continue;
             }
@@ -1069,11 +1075,11 @@ impl FontEngine {
             else {
                 continue;
             };
-            if let Some(entry) = self.ensure_glyph(font_idx, glyph_id, weight, false) {
+            if let Some(entry) = self.ensure_glyph(font_idx, glyph_id, weight, cols == 2) {
                 if entry.width > 0 && entry.height > 0 {
                     out.push(DrawGlyph {
                         cell_idx: i,
-                        col: start_col + i,
+                        col,
                         row,
                         fg: [255, 255, 255],
                         entry,
@@ -1086,6 +1092,26 @@ impl FontEngine {
     pub fn sample_font_count(&self) -> usize {
         self.fonts.len()
     }
+}
+
+/// Columns a character takes up in the terminal's grid.
+fn char_cols(ch: char) -> usize {
+    ch.width().unwrap_or(0)
+}
+
+/// Columns `text` takes up in the terminal's grid.
+pub fn text_cols(text: &str) -> usize {
+    text.chars().map(char_cols).sum()
+}
+
+/// The part of `text` that fits into `cols` columns.
+pub fn clip_to_cols(text: &str, cols: usize) -> &str {
+    let mut used = 0;
+    let end = text.char_indices().find(|&(_, ch)| {
+        used += char_cols(ch);
+        used > cols
+    });
+    &text[..end.map_or(text.len(), |(i, _)| i)]
 }
 
 #[derive(Debug, Clone, Copy)]

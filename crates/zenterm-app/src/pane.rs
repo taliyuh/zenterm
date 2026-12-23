@@ -1,6 +1,6 @@
 use crate::drag;
 use crate::gl_loader::create_glow_context;
-use crate::history::{first_word_suffix, SharedHistory};
+use crate::history::{first_word_suffix, new_session_id, HistoryContext, HistorySearchHit, SharedHistory};
 use crate::term_area::TermArea;
 use glow::HasContext;
 use gtk4::glib;
@@ -233,6 +233,11 @@ struct PaneState {
     history: SharedHistory,
     ghost_suggestion: Option<(usize, usize, String)>,
     pending_history_cmd: Option<(String, Option<PathBuf>)>,
+    /// The last command recorded from this pane.
+    prev_history_cmd: Option<Rc<str>>,
+    history_session: u32,
+    /// Top folder of the git repository for the folder it was looked up for.
+    repo_root: Option<(PathBuf, Option<PathBuf>)>,
     on_meta_changed: Option<Rc<dyn Fn(TabMeta)>>,
     on_hud: Option<Rc<dyn Fn(String)>>,
     on_close_requested: Option<Rc<dyn Fn()>>,
@@ -252,6 +257,25 @@ struct PaneState {
     drag_autoscroll: Option<glib::SourceId>,
     /// Viewport row the context menu was opened on.
     context_row: Option<usize>,
+}
+
+impl PaneState {
+    /// Looks up the git repository once per folder, not on every key press.
+    fn find_repo_root(&mut self) {
+        let Some(cwd) = &self.cwd else { return };
+        if self.repo_root.as_ref().is_none_or(|(of, _)| of != cwd) {
+            let root = zenterm_pty::git_root_for_path(cwd).map(PathBuf::from);
+            self.repo_root = Some((cwd.clone(), root));
+        }
+    }
+
+    fn history_context(&self) -> HistoryContext<'_> {
+        HistoryContext {
+            cwd: self.cwd.as_deref().and_then(|p| p.to_str()),
+            repo: self.repo_root.as_ref().and_then(|(_, root)| root.as_ref()?.to_str()),
+            prev: self.prev_history_cmd.as_deref(),
+        }
+    }
 }
 
 /// Pointer travel (px) before a press turns into a selection drag, so a click
@@ -459,6 +483,9 @@ impl ZenPane {
             history,
             ghost_suggestion: None,
             pending_history_cmd: None,
+            prev_history_cmd: None,
+            history_session: new_session_id(pane_id),
+            repo_root: None,
             on_meta_changed: None,
             on_hud: None,
             on_close_requested: None,
@@ -925,6 +952,39 @@ impl ZenPane {
         if let Some(cb) = cb {
             cb(&payload);
         }
+    }
+
+    /// The command typed so far, when the cursor is at its end.
+    pub fn typed_command(&self) -> Option<String> {
+        let st = self.state.borrow();
+        if st.pty.is_password_prompt() {
+            return None;
+        }
+        let term = st.terminal.lock_ui();
+        term.session.current_prompt_input().map(|(_, _, typed)| typed)
+    }
+
+    /// Puts `command` at the prompt in place of what is typed there.
+    pub fn replace_typed_command(&self, command: &str) {
+        let typed = self.state.borrow().terminal.lock_ui().session.has_prompt_input();
+        if typed {
+            // Ctrl+E, Ctrl+U: to the end of the line, then delete it.
+            write_user_bytes(&self.state, &self.gl_area.downgrade(), b"\x05\x15");
+        }
+        self.write_paste_text(command);
+    }
+
+    /// Commands matching `query`, ranked for this pane's prompt.
+    pub fn search_history(&self, query: &str, cwd_only: bool, limit: usize) -> Vec<HistorySearchHit> {
+        let cwd = self.cwd();
+        let mut st = self.state.borrow_mut();
+        st.find_repo_root();
+        let ctx = HistoryContext {
+            cwd: cwd.as_deref().and_then(|p| p.to_str()),
+            ..st.history_context()
+        };
+        let hits = st.history.borrow_mut().search_fuzzy(query, ctx, cwd_only, limit);
+        hits
     }
 
     pub fn send_text_as_keystrokes(&self, text: &str) {
@@ -1759,7 +1819,7 @@ impl ZenPane {
                         let rest = &suffix[chunk.len()..];
                         if !rest.is_empty() {
                             st.ghost_suggestion =
-                                Some((row, col + chunk.chars().count(), rest.to_string()));
+                                Some((row, col + zenterm_render::text_cols(&chunk), rest.to_string()));
                         }
                         chunk
                     })
@@ -2298,11 +2358,16 @@ fn drain_pane_by_id(pane_id: u64) {
                     }
                     zenterm_vt::PromptMark::CommandFinished { exit_code } => {
                         if let Some((cmd, cmd_cwd)) = st.pending_history_cmd.take() {
-                            st.history.borrow_mut().record(
+                            let recorded = st.history.borrow_mut().record(
                                 &cmd,
                                 cmd_cwd.as_deref(),
                                 exit_code,
+                                st.history_session,
+                                st.prev_history_cmd.as_deref(),
                             );
+                            if recorded.is_some() {
+                                st.prev_history_cmd = recorded;
+                            }
                         }
                         st.last_command_duration =
                             st.command_started_at.map(|t| t.elapsed());
@@ -2340,15 +2405,11 @@ fn drain_pane_by_id(pane_id: u64) {
         }
         if got_data {
             st.ghost_suggestion = inline_prompt.and_then(|(row, col, typed)| {
-                let cwd_owned = st
-                    .cwd
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .map(str::to_owned);
+                st.find_repo_root();
                 let suffix = st
                     .history
                     .borrow_mut()
-                    .suggest_inline(&typed, cwd_owned.as_deref())?;
+                    .suggest_inline(&typed, st.history_context())?;
                 Some((row, col, suffix))
             });
         }

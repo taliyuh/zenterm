@@ -579,6 +579,30 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_is_past_both_cells_of_a_wide_character() {
+        let mut s = sized_session(20, 4);
+        s.feed("\x1b]133;B\x07out \u{4F60}".as_bytes());
+        assert_eq!(s.current_prompt_input(), Some((0, 6, "out \u{4F60}".to_string())));
+    }
+
+    #[test]
+    fn knows_when_something_is_typed_at_the_prompt() {
+        let mut s = sized_session(20, 4);
+        s.feed(b"\x1b]133;A\x07$ ");
+        assert!(!s.has_prompt_input());
+        s.feed(b"\x1b]133;B\x07");
+        assert!(!s.has_prompt_input());
+        s.feed(b" ");
+        assert!(s.has_prompt_input());
+        s.feed(b"ls\x1b[3D");
+        assert!(s.has_prompt_input(), "cursor back at the start");
+        s.feed(b"\x1b[3Cx and a long line that wraps");
+        assert!(s.has_prompt_input());
+        s.feed(b"\r\n\x1b]133;C\x07out");
+        assert!(!s.has_prompt_input(), "a command is running");
+    }
+
+    #[test]
     fn prompt_input_tracking_and_executed_command_capture() {
         let mut s = make_session();
         s.feed(b"\x1b]133;A\x07~/repo $ \x1b]133;B\x07cargo t");

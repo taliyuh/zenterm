@@ -42,6 +42,11 @@ pub fn run() -> glib::ExitCode {
     let dark_provider_cell: Rc<RefCell<Option<gtk4::CssProvider>>> = Rc::new(RefCell::new(None));
     let last_saved_toml: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let history: SharedHistory = Rc::new(RefCell::new(HistoryStore::new(standalone)));
+    // Read it once the window is up, so that the first key press doesn't wait.
+    let history_preload = Rc::clone(&history);
+    glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+        history_preload.borrow_mut().ensure_loaded();
+    });
 
     let windows_startup = Rc::clone(&windows);
     let cfg_startup = Arc::clone(&cfg_mgr);

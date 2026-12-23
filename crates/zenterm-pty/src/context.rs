@@ -249,40 +249,26 @@ fn format_ssh_target(dest: &str, explicit_user: Option<&str>, local_user: &str) 
     }
 }
 
-pub fn git_branch_for_path(start: &Path) -> Option<String> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        let git_path = dir.join(".git");
-        let head_path = if git_path.is_dir() {
-            git_path.join("HEAD")
-        } else if git_path.is_file() {
-            // Submodule or worktree `.git` file pointing to `gitdir: ...`
-            if let Ok(content) = fs::read_to_string(&git_path) {
-                if let Some(rel) = content.trim().strip_prefix("gitdir:") {
-                    let p = PathBuf::from(rel.trim());
-                    let resolved = if p.is_absolute() { p } else { dir.join(p) };
-                    resolved.join("HEAD")
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        } else {
-            cur = dir.parent();
-            continue;
-        };
+/// The folder at or above `start` that holds `.git`.
+pub fn git_root_for_path(start: &Path) -> Option<&Path> {
+    start.ancestors().find(|dir| dir.join(".git").exists())
+}
 
-        if let Ok(head) = fs::read_to_string(head_path) {
-            let trimmed = head.trim();
-            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-                return Some(branch.to_string());
-            }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_string());
-            }
-        }
-        return None;
+pub fn git_branch_for_path(start: &Path) -> Option<String> {
+    let root = git_root_for_path(start)?;
+    let git_path = root.join(".git");
+    let head_path = if git_path.is_dir() {
+        git_path.join("HEAD")
+    } else {
+        // Submodule or worktree `.git` file pointing to `gitdir: ...`
+        let content = fs::read_to_string(&git_path).ok()?;
+        let gitdir = Path::new(content.trim().strip_prefix("gitdir:")?.trim());
+        root.join(gitdir).join("HEAD")
+    };
+    let head = fs::read_to_string(head_path).ok()?;
+    let head = head.trim();
+    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        return Some(branch.to_string());
     }
-    None
+    head.get(..7).map(str::to_string)
 }

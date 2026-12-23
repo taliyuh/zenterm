@@ -48,6 +48,24 @@ mod tests {
     }
 
     #[test]
+    fn labels_take_as_many_columns_as_the_terminal_gives_them() {
+        // é is written as e and a combining accent.
+        let text = "a\u{4F60}\u{597D}e\u{301}b";
+        assert_eq!(text_cols(text), 7);
+        assert_eq!(clip_to_cols(text, 2), "a");
+        assert_eq!(clip_to_cols(text, 3), "a\u{4F60}");
+        assert_eq!(clip_to_cols(text, 6), "a\u{4F60}\u{597D}e\u{301}");
+        assert_eq!(clip_to_cols(text, 80), text);
+        assert_eq!(clip_to_cols(text, 0), "");
+
+        let mut engine = FontEngine::new(FontConfig::default(), 1.0, false);
+        let mut glyphs = Vec::new();
+        engine.shape_label_into("a\u{4F60}b c", 0, 5, false, &mut glyphs);
+        let col_of = |i: usize| glyphs.iter().find(|g| g.cell_idx == i).map(|g| g.col);
+        assert_eq!((col_of(0), col_of(2), col_of(4)), (Some(5), Some(8), Some(10)));
+    }
+
+    #[test]
     fn procedural_box_drawing_fills_exact_cell() {
         let bmp = rasterize_procedural('█', 10, 20).unwrap();
         assert_eq!(bmp.len(), 200);

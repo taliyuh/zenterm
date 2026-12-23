@@ -955,11 +955,7 @@ impl ZenWindow {
             return;
         }
         if let Some(pane) = self.active_pane() {
-            self.history_overlay.open(
-                Rc::clone(&self.history),
-                pane,
-                self.window.width(),
-            );
+            self.history_overlay.open(pane, self.window.width());
         }
     }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+unicode-width.workspace = true
 zenterm-vt = { path = "../zenterm-vt" }
 zenterm-config = { path = "../zenterm-config" }
 glow.workspace = true

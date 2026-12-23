@@ -1,4 +1,4 @@
-use crate::history::{format_relative_age, HistorySearchHit, SharedHistory};
+use crate::history::{format_relative_age, HistorySearchHit};
 use crate::pane::ZenPane;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -1603,15 +1603,24 @@ impl Default for QuickSelectState {
 
 fn highlight_markup(text: &str, match_indices: &[u32]) -> String {
     let mut out = String::with_capacity(text.len() + match_indices.len() * 24);
+    let mut open = false;
     for (idx, ch) in text.chars().enumerate() {
-        let esc = glib::markup_escape_text(&ch.to_string());
-        if match_indices.contains(&(idx as u32)) {
-            out.push_str("<span foreground=\"#4DA3FF\" weight=\"bold\">");
-            out.push_str(&esc);
-            out.push_str("</span>");
-        } else {
-            out.push_str(&esc);
+        let hit = match_indices.contains(&(idx as u32));
+        if hit != open {
+            out.push_str(if hit { "<span foreground=\"#4DA3FF\" weight=\"bold\">" } else { "</span>" });
+            open = hit;
         }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            // Pango rejects the whole text for these.
+            c if c.is_control() && !matches!(c, '\n' | '\t') => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    if open {
+        out.push_str("</span>");
     }
     out
 }
@@ -1620,14 +1629,26 @@ fn highlight_markup(text: &str, match_indices: &[u32]) -> String {
 // Smart Command History Overlay (Ctrl+R / Ctrl+Shift+R)
 // ============================================================================
 
+struct HistoryRow {
+    root: gtk4::Box,
+    dot: gtk4::Label,
+    command: gtk4::Label,
+    exit: gtk4::Label,
+    cwd: gtk4::Label,
+    age: gtk4::Label,
+}
+
 #[derive(Clone)]
 pub struct HistoryOverlay {
     pub scrim: gtk4::Box,
     sheet: gtk4::Box,
     entry: gtk4::Entry,
     scope_btn: gtk4::Button,
+    scroller: gtk4::ScrolledWindow,
     list_box: gtk4::Box,
-    history: Rc<RefCell<Option<SharedHistory>>>,
+    /// Row widgets, made as needed and then reused for every search.
+    rows: Rc<RefCell<Vec<HistoryRow>>>,
+    no_hits: gtk4::Label,
     target_pane: Rc<RefCell<Option<ZenPane>>>,
     cwd_only: Rc<RefCell<bool>>,
     hits: Rc<RefCell<Vec<HistorySearchHit>>>,
@@ -1687,13 +1708,19 @@ impl HistoryOverlay {
         scroller.set_child(Some(&list_box));
 
         let footer = gtk4::Label::new(Some(
-            "↵ insert  ·  Shift+↵ run  ·  Tab this dir  ·  esc close",
+            "↵ insert  ·  Shift+↵ run  ·  Tab this dir  ·  'exact  ^start  !without  ·  esc close",
         ));
         footer.add_css_class("zen-palette-footer");
         footer.set_xalign(0.0);
 
+        let no_hits = gtk4::Label::new(Some("No matching commands in history"));
+        no_hits.add_css_class("zen-palette-sub");
+        no_hits.set_margin_top(18);
+        no_hits.set_margin_bottom(18);
+
         sheet.append(&input_row);
         sheet.append(&scroller);
+        sheet.append(&no_hits);
         sheet.append(&footer);
 
         let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1709,8 +1736,10 @@ impl HistoryOverlay {
             sheet,
             entry,
             scope_btn,
+            scroller,
             list_box,
-            history: Rc::new(RefCell::new(None)),
+            rows: Rc::new(RefCell::new(Vec::new())),
+            no_hits,
             target_pane: Rc::new(RefCell::new(None)),
             cwd_only: Rc::new(RefCell::new(false)),
             hits: Rc::new(RefCell::new(Vec::new())),
@@ -1731,18 +1760,20 @@ impl HistoryOverlay {
         self.scrim.is_visible()
     }
 
-    pub fn open(&self, history: SharedHistory, pane: ZenPane, window_width: i32) {
+    /// Opens a search for what is typed in `pane` so far.
+    pub fn open(&self, pane: ZenPane, window_width: i32) {
         let w = ((window_width as f64) * 0.66).clamp(520.0, 760.0).round() as i32;
         self.sheet.set_size_request(w, -1);
         *self.last_pointer.borrow_mut() = POINTER_UNKNOWN;
-        *self.history.borrow_mut() = Some(history);
+        // Without a pane yet, setting the text doesn't search.
+        self.entry.set_text(&pane.typed_command().unwrap_or_default());
         *self.target_pane.borrow_mut() = Some(pane);
         *self.selected_idx.borrow_mut() = 0;
         self.sync_scope_button();
-        self.entry.set_text("");
         self.refilter();
         self.scrim.set_visible(true);
         self.entry.grab_focus();
+        self.entry.set_position(-1);
     }
 
     pub fn close(&self) {
@@ -1751,6 +1782,7 @@ impl HistoryOverlay {
         }
         self.scrim.set_visible(false);
         *self.target_pane.borrow_mut() = None;
+        self.hits.borrow_mut().clear();
         if let Some(cb) = &*self.on_close.borrow() {
             cb();
         }
@@ -1782,6 +1814,10 @@ impl HistoryOverlay {
             h.refilter();
         });
 
+        // The entry handles a plain Enter itself, before the key handler below.
+        let h = self.clone();
+        self.entry.connect_activate(move |_| h.activate_selected(false));
+
         let h = self.clone();
         self.scope_btn.connect_clicked(move |_| {
             h.toggle_scope();
@@ -1803,8 +1839,8 @@ impl HistoryOverlay {
                     h.toggle_scope();
                     glib::Propagation::Stop
                 }
-                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
-                    h.activate_selected(shift);
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter if shift => {
+                    h.activate_selected(true);
                     glib::Propagation::Stop
                 }
                 gtk4::gdk::Key::Down => {
@@ -1837,8 +1873,8 @@ impl HistoryOverlay {
         self.entry.add_controller(key);
 
         let click = gtk4::GestureClick::new();
-        let h = self.clone();
         let sheet_weak = self.sheet.downgrade();
+        let h = self.clone();
         click.connect_pressed(move |_, _, x, y| {
             if let Some(s) = sheet_weak.upgrade() {
                 if let Some(bounds) = s.compute_bounds(&h.scrim) {
@@ -1869,7 +1905,7 @@ impl HistoryOverlay {
         let pane = self.target_pane.borrow().clone();
         self.close();
         if let (Some(cmd), Some(p)) = (cmd, pane) {
-            p.write_paste_text(&cmd);
+            p.replace_typed_command(&cmd);
             if execute {
                 p.send_text_as_keystrokes("\r");
             }
@@ -1877,115 +1913,108 @@ impl HistoryOverlay {
     }
 
     fn refilter(&self) {
-        let Some(hist) = self.history.borrow().clone() else {
+        let Some(pane) = self.target_pane.borrow().clone() else {
             return;
         };
-        let cwd = self
-            .target_pane
-            .borrow()
-            .as_ref()
-            .and_then(|p| p.cwd())
-            .map(|p| p.to_string_lossy().into_owned());
         let cwd_only = *self.cwd_only.borrow();
-        let query = self.entry.text().to_string();
-        let results = hist
-            .borrow_mut()
-            .search_fuzzy(&query, cwd.as_deref(), cwd_only, 40);
-        *self.hits.borrow_mut() = results;
-        self.rebuild_rows();
+        *self.hits.borrow_mut() = pane.search_history(&self.entry.text(), cwd_only, 40);
+        self.fill_rows();
     }
 
-    fn rebuild_rows(&self) {
-        clear_rows(&self.list_box);
-
+    fn fill_rows(&self) {
         let hits = self.hits.borrow();
-        if hits.is_empty() {
-            let empty = gtk4::Label::new(Some("No matching commands in history"));
-            empty.add_css_class("zen-palette-sub");
-            empty.set_margin_top(14);
-            empty.set_margin_bottom(14);
-            self.list_box.append(&empty);
-            return;
+        let mut rows = self.rows.borrow_mut();
+        while rows.len() < hits.len() {
+            let row = self.new_row(rows.len());
+            self.list_box.append(&row.root);
+            rows.push(row);
         }
+        for row in &rows[hits.len()..] {
+            row.root.set_visible(false);
+        }
+        for (row, hit) in rows.iter().zip(hits.iter()) {
+            row.show(hit);
+        }
+        self.scroller.set_visible(!hits.is_empty());
+        self.no_hits.set_visible(hits.is_empty());
 
-        let sel = (*self.selected_idx.borrow()).min(hits.len().saturating_sub(1));
-        *self.selected_idx.borrow_mut() = sel;
-
-        for (idx, hit) in hits.iter().enumerate() {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            row.add_css_class("zen-palette-row");
-            if idx == sel {
-                row.add_css_class("selected");
-            }
-
-            let dot = gtk4::Label::new(Some("●"));
-            if matches!(hit.last_exit_code, Some(c) if c != 0) {
-                dot.add_css_class("zen-history-err");
+        let mut sel = self.selected_idx.borrow_mut();
+        *sel = (*sel).min(hits.len().saturating_sub(1));
+        for (idx, row) in rows.iter().enumerate() {
+            if idx == *sel {
+                row.root.add_css_class("selected");
             } else {
-                dot.add_css_class("zen-history-ok");
+                row.root.remove_css_class("selected");
             }
-
-            let cmd_lbl = gtk4::Label::new(None);
-            cmd_lbl.add_css_class("zen-history-cmd");
-            cmd_lbl.set_xalign(0.0);
-            cmd_lbl.set_hexpand(true);
-            cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            cmd_lbl.set_markup(&highlight_markup(&hit.command, &hit.match_indices));
-
-            row.append(&dot);
-            row.append(&cmd_lbl);
-
-            if let Some(ec) = hit.last_exit_code.filter(|&c| c != 0) {
-                let ec_lbl = gtk4::Label::new(Some(&format!("exit {ec}")));
-                ec_lbl.add_css_class("zen-hover-err");
-                row.append(&ec_lbl);
-            }
-
-            if let Some(cwd) = &hit.last_cwd {
-                let base = std::path::Path::new(cwd)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| cwd.clone());
-                let cwd_lbl = gtk4::Label::new(Some(&base));
-                cwd_lbl.add_css_class("zen-palette-sub");
-                cwd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-                row.append(&cwd_lbl);
-            }
-
-            let age = format_relative_age(hit.timestamp);
-            if !age.is_empty() {
-                let age_lbl = gtk4::Label::new(Some(&age));
-                age_lbl.add_css_class("zen-palette-sub");
-                age_lbl.add_css_class("zen-counter");
-                row.append(&age_lbl);
-            }
-
-            let motion = gtk4::EventControllerMotion::new();
-            let h = self.clone();
-            motion.connect_motion(move |ctrl, x, y| {
-                if pointer_moved(&h.last_pointer, ctrl, &h.sheet, x, y) {
-                    *h.selected_idx.borrow_mut() = idx;
-                    h.update_selection_classes();
-                }
-            });
-            row.add_controller(motion);
-
-            let click = gtk4::GestureClick::new();
-            let h = self.clone();
-            click.connect_pressed(move |g, _, _, _| {
-                let shift = g
-                    .current_event_state()
-                    .contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-                *h.selected_idx.borrow_mut() = idx;
-                h.activate_selected(shift);
-            });
-            row.add_controller(click);
-
-            self.list_box.append(&row);
         }
+        self.scroller.vadjustment().set_value(0.0);
+    }
+
+    fn new_row(&self, idx: usize) -> HistoryRow {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        root.add_css_class("zen-palette-row");
+
+        let dot = gtk4::Label::new(Some("●"));
+        let command = gtk4::Label::new(None);
+        command.add_css_class("zen-history-cmd");
+        command.set_xalign(0.0);
+        command.set_hexpand(true);
+        command.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let exit = gtk4::Label::new(None);
+        exit.add_css_class("zen-hover-err");
+        let cwd = gtk4::Label::new(None);
+        cwd.add_css_class("zen-palette-sub");
+        cwd.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        let age = gtk4::Label::new(None);
+        age.add_css_class("zen-palette-sub");
+        age.add_css_class("zen-counter");
+        for label in [&dot, &command, &exit, &cwd, &age] {
+            root.append(label);
+        }
+
+        let motion = gtk4::EventControllerMotion::new();
+        let h = self.clone();
+        motion.connect_motion(move |ctrl, x, y| {
+            if pointer_moved(&h.last_pointer, ctrl, &h.sheet, x, y) {
+                *h.selected_idx.borrow_mut() = idx;
+                h.update_selection_classes();
+            }
+        });
+        root.add_controller(motion);
+
+        let click = gtk4::GestureClick::new();
+        let h = self.clone();
+        click.connect_pressed(move |g, _, _, _| {
+            let shift = g
+                .current_event_state()
+                .contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            *h.selected_idx.borrow_mut() = idx;
+            h.activate_selected(shift);
+        });
+        root.add_controller(click);
+
+        HistoryRow { root, dot, command, exit, cwd, age }
     }
 
     fn update_selection_classes(&self) {
         select_row(&self.list_box, *self.selected_idx.borrow());
     }
+}
+
+impl HistoryRow {
+    fn show(&self, hit: &HistorySearchHit) {
+        let failed = hit.last_exit_code.filter(|&c| c != 0);
+        self.dot.set_css_classes(&[if failed.is_some() { "zen-history-err" } else { "zen-history-ok" }]);
+        self.command.set_markup(&highlight_markup(&hit.command, &hit.match_indices));
+        set_or_hide(&self.exit, &failed.map(|c| format!("exit {c}")).unwrap_or_default());
+        let cwd = hit.cwd.as_deref().unwrap_or_default();
+        set_or_hide(&self.cwd, cwd.rsplit('/').find(|s| !s.is_empty()).unwrap_or(cwd));
+        set_or_hide(&self.age, &format_relative_age(hit.timestamp));
+        self.root.set_visible(true);
+    }
+}
+
+fn set_or_hide(label: &gtk4::Label, text: &str) {
+    label.set_text(text);
+    label.set_visible(!text.is_empty());
 }

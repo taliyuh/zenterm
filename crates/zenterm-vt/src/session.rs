@@ -589,6 +589,19 @@ impl TerminalSession {
         Some((cur_line as usize, cur_col, typed))
     }
 
+    /// Whether anything is typed at the prompt, wherever the cursor is in it.
+    pub fn has_prompt_input(&self) -> bool {
+        let Some(start) = self.input_start.filter(|_| self.at_prompt && !self.is_alt_screen()) else {
+            return false;
+        };
+        let grid = self.term.grid();
+        if (grid.cursor.point.line.0, grid.cursor.point.column.0) != start {
+            return true;
+        }
+        let row = &grid[Line(start.0)];
+        (start.1..self.term.columns()).any(|c| row[Column(c)].c != ' ')
+    }
+
     fn extract_executed_command(&self) -> Option<String> {
         let (start_line, start_col) = self.input_start?;
         if self.is_alt_screen() || start_line < self.term.topmost_line().0 {

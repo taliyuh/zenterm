@@ -1,5 +1,5 @@
 use crate::atlas::ShelfAtlas;
-use crate::font::{CellMetrics, DrawGlyph, FontEngine};
+use crate::font::{clip_to_cols, CellMetrics, DrawGlyph, FontEngine};
 use glow::HasContext;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -543,19 +543,16 @@ impl TerminalRenderer {
                 && grow < snapshot.rows
                 && gcol < snapshot.cols
             {
-                let max_chars = snapshot.cols.saturating_sub(gcol);
-                if max_chars > 0 {
-                    let clipped: String = gtext.chars().take(max_chars).collect();
-                    let rgb = mix_rgb(
-                        [theme.fg.r, theme.fg.g, theme.fg.b],
-                        [theme.bg.r, theme.bg.g, theme.bg.b],
-                        0.58,
-                    );
-                    let color = [rgb[0], rgb[1], rgb[2], 255];
-                    let before = scratch.glyphs.len();
-                    fonts.shape_label_into(&clipped, grow, gcol, false, &mut scratch.glyphs);
-                    scratch.note_colors.push((scratch.glyphs.len() - before, color));
-                }
+                let clipped = clip_to_cols(gtext, snapshot.cols - gcol);
+                let rgb = mix_rgb(
+                    [theme.fg.r, theme.fg.g, theme.fg.b],
+                    [theme.bg.r, theme.bg.g, theme.bg.b],
+                    0.58,
+                );
+                let color = [rgb[0], rgb[1], rgb[2], 255];
+                let before = scratch.glyphs.len();
+                fonts.shape_label_into(clipped, grow, gcol, false, &mut scratch.glyphs);
+                scratch.note_colors.push((scratch.glyphs.len() - before, color));
             }
         }
 
