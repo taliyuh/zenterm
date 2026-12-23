@@ -54,6 +54,13 @@ if [ -z "${ZENTERM_SHELL_INTEGRATION_LOADED:-}" ]; then
     # starship, atuin, ...): register through its hooks instead of fighting it.
     preexec_functions+=(__zenterm_mark_exec)
     precmd_functions+=(__zenterm_precmd __zenterm_mark_ps1)
+    # It arms itself during the first prompt. A prompt hook that runs after that
+    # (systemd's profile.d adds one) then passes for the first command, and the
+    # one really typed goes unnoticed: arm it again after the last hook.
+    if declare -F __bp_interactive_mode >/dev/null &&
+      (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+      PROMPT_COMMAND+=(__bp_interactive_mode)
+    fi
   else
     # Only commands typed at the prompt count: the trap ignores everything run
     # from PROMPT_COMMAND (e.g. a prompt theme) until it has finished.
