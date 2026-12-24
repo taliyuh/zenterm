@@ -1,17 +1,16 @@
-use crate::atlas::ShelfAtlas;
+use crate::atlas::{AtlasEntry, ShelfAtlas};
 use crate::font::{clip_to_cols, CellMetrics, DrawGlyph, FontEngine};
 use glow::HasContext;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use zenterm_config::{CursorStyleConfig, ThemePalette};
-use zenterm_vt::{CursorShape, QuickSelectMatch, RenderSnapshot};
+use zenterm_config::ThemePalette;
+use zenterm_vt::{CursorShape, QuickSelectMatch, RenderSnapshot, UnderlineStyle};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PaneRenderState<'a> {
     pub is_focused: bool,
     pub window_focused: bool,
     pub cursor_blink_visible: bool,
-    pub cursor_style_override: CursorStyleConfig,
     pub inactive_dim: f32,
     pub padding_x: u16,
     pub padding_y: u16,
@@ -311,6 +310,7 @@ impl TerminalRenderer {
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 
+        fonts.make_room();
         let metrics = fonts.metrics();
         let (ox, oy) = Self::grid_origin(
             viewport_px,
@@ -444,7 +444,8 @@ impl TerminalRenderer {
                     && state
                         .hovered_link
                         .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h));
-                let has_underline = cell.flags.any_underline() || is_hovered_link;
+                let underline = cell.flags.underline_style();
+                let has_underline = underline.is_some() || is_hovered_link;
                 let has_strike = cell.flags.strikeout();
 
                 if has_underline || has_strike {
@@ -454,14 +455,24 @@ impl TerminalRenderer {
                     if has_underline {
                         let ucolor = if is_hovered_link && state.ctrl_held {
                             link_u8
+                        } else if let Some(own) = snapshot.underline_color(cell_idx) {
+                            let c = dimmed_fg(own, theme, state.is_focused, state.inactive_dim);
+                            [c[0], c[1], c[2], 255]
                         } else {
                             fg_u8
                         };
-                        scratch.row_overlays.push(QuadInstance {
-                            pos: [x, (y + uy_off).min(y + ch - ut)],
-                            size: [cw, ut],
-                            color: ucolor,
-                        });
+                        match underline {
+                            None | Some(UnderlineStyle::Single) => scratch.row_overlays.push(QuadInstance {
+                                pos: [x, (y + uy_off).min(y + ch - ut)],
+                                size: [cw, ut],
+                                color: ucolor,
+                            }),
+                            Some(style) => {
+                                if let Some(entry) = fonts.underline(style) {
+                                    scratch.mono.push(glyph_at(&entry, x, y, ucolor));
+                                }
+                            }
+                        }
                     }
                     if has_strike {
                         scratch.row_overlays.push(QuadInstance {
@@ -564,6 +575,32 @@ impl TerminalRenderer {
         let colw = fonts.color_atlas.width.max(1) as f32;
         let colh = fonts.color_atlas.height.max(1) as f32;
 
+        let blinked_off = !state.cursor_blink_visible && state.is_focused && state.window_focused;
+        let cursor = Some(&snapshot.cursor).filter(|c| c.visible && !blinked_off);
+        let cursor_active = state.is_focused && state.window_focused;
+        let cursor_idx = cursor.map_or(usize::MAX, |c| c.row * snapshot.cols + c.col);
+        let cursor_rgb = snapshot.cursor.color.unwrap_or([theme.cursor.r, theme.cursor.g, theme.cursor.b]);
+        // Under a solid block, the character shows in the text colour made for it.
+        let block_text = (cursor_active && snapshot.cursor.shape == CursorShape::Block).then(|| {
+            if snapshot.cursor.color.is_none() {
+                [theme.cursor_text.r, theme.cursor_text.g, theme.cursor_text.b]
+            } else if u32::from(cursor_rgb[0]) * 2 + u32::from(cursor_rgb[1]) * 5 + u32::from(cursor_rgb[2]) > 1080 {
+                [0; 3]
+            } else {
+                [255; 3]
+            }
+        });
+
+        // Cells that a Quick Select label takes the place of.
+        let labels: Vec<std::ops::Range<usize>> = state.quick_select.map_or(Vec::new(), |(matches, typed)| {
+            let shown = matches.iter().filter(|m| m.label.starts_with(typed));
+            let cells = shown.map(|m| {
+                let first = m.row * snapshot.cols + m.start_col;
+                first..first + m.label.len()
+            });
+            cells.collect()
+        });
+
         let mut note_iter = scratch.note_colors.iter().flat_map(|&(n, c)| std::iter::repeat_n(c, n));
         for (gi, g) in scratch.glyphs.iter().enumerate() {
             if gi >= note_start {
@@ -588,12 +625,14 @@ impl TerminalRenderer {
                 }
                 continue;
             }
-            if g.entry.width == 0 || g.entry.height == 0 {
+            if g.entry.width == 0 || g.entry.height == 0 || labels.iter().any(|l| l.contains(&g.cell_idx)) {
                 continue;
             }
             let cell = snapshot.cells.get(g.cell_idx);
             let fg = if let Some(c) = cell {
-                if c.search_current() {
+                if let Some(text) = block_text.filter(|_| g.cell_idx == cursor_idx) {
+                    text
+                } else if c.search_current() {
                     [
                         theme.search_current_fg.r,
                         theme.search_current_fg.g,
@@ -632,61 +671,38 @@ impl TerminalRenderer {
         }
 
         // 3. Cursor
-        if snapshot.cursor.visible && (state.cursor_blink_visible || !state.is_focused || !state.window_focused) {
-            let cx = ox as f32 + snapshot.cursor.col as f32 * cw;
-            let cy = oy as f32 + snapshot.cursor.row as f32 * ch;
-            let cur_col = theme.cursor.to_f32_array();
-            let cc = rgba_u8([cur_col[0], cur_col[1], cur_col[2], 1.0]);
-
-            if !state.window_focused || !state.is_focused {
-                let fg_c = theme.fg.to_f32_array();
-                let hollow = rgba_u8([fg_c[0], fg_c[1], fg_c[2], 0.50]);
-                let t = (1.0 * scale_factor as f32).round().max(1.0);
-                push_quad_inst(&mut scratch.quads, cx, cy, cw, t, hollow);
-                push_quad_inst(&mut scratch.quads, cx, cy + ch - t, cw, t, hollow);
-                push_quad_inst(&mut scratch.quads, cx, cy, t, ch, hollow);
-                push_quad_inst(&mut scratch.quads, cx + cw - t, cy, t, ch, hollow);
-            } else {
-                let effective_shape = match snapshot.cursor.shape {
-                    CursorShape::Block if state.cursor_style_override == CursorStyleConfig::Bar => CursorShape::Beam,
-                    CursorShape::Block if state.cursor_style_override == CursorStyleConfig::Underline => CursorShape::Underline,
-                    other => other,
-                };
-                match effective_shape {
-                    CursorShape::Beam => {
-                        let w = (2.0 * scale_factor as f32).round().max(2.0);
-                        push_quad_inst(&mut scratch.quads, cx, cy, w, ch, cc);
-                    }
-                    CursorShape::Underline => {
-                        let h = (2.0 * scale_factor as f32).round().max(2.0);
-                        push_quad_inst(&mut scratch.quads, cx, cy + ch - h, cw, h, cc);
-                    }
-                    CursorShape::Block => {
-                        push_quad_inst(
-                            &mut scratch.quads,
-                            cx,
-                            cy,
-                            cw,
-                            ch,
-                            rgba_u8([cur_col[0], cur_col[1], cur_col[2], 0.88]),
-                        );
-                    }
-                    CursorShape::HollowBlock => {
-                        let t = (1.5 * scale_factor as f32).round().max(1.0);
-                        push_quad_inst(&mut scratch.quads, cx, cy, cw, t, cc);
-                        push_quad_inst(&mut scratch.quads, cx, cy + ch - t, cw, t, cc);
-                        push_quad_inst(&mut scratch.quads, cx, cy, t, ch, cc);
-                        push_quad_inst(&mut scratch.quads, cx + cw - t, cy, t, ch, cc);
-                    }
-                    CursorShape::Hidden => {}
+        if let Some(cursor) = cursor {
+            let cx = ox as f32 + cursor.col as f32 * cw;
+            let cy = oy as f32 + cursor.row as f32 * ch;
+            let wide = snapshot.cells.get(cursor_idx).is_some_and(|c| c.flags.wide_char());
+            let w = if wide { 2.0 * cw } else { cw };
+            let cc = [cursor_rgb[0], cursor_rgb[1], cursor_rgb[2], 255];
+            let quads = &mut scratch.quads;
+            let mut hollow = |t: f32, color: [u8; 4]| {
+                push_quad_inst(quads, cx, cy, w, t, color);
+                push_quad_inst(quads, cx, cy + ch - t, w, t, color);
+                push_quad_inst(quads, cx, cy + t, t, ch - 2.0 * t, color);
+                push_quad_inst(quads, cx + w - t, cy + t, t, ch - 2.0 * t, color);
+            };
+            let thin = (2.0 * scale_factor as f32).round().max(2.0);
+            match cursor.shape {
+                CursorShape::Hidden => {}
+                _ if !cursor_active => {
+                    hollow((scale_factor as f32).round().max(1.0), [theme.fg.r, theme.fg.g, theme.fg.b, 128]);
                 }
+                CursorShape::HollowBlock => hollow((1.5 * scale_factor as f32).round().max(1.0), cc),
+                CursorShape::Beam => push_quad_inst(quads, cx, cy, thin, ch, cc),
+                CursorShape::Underline => push_quad_inst(quads, cx, cy + ch - thin, w, thin, cc),
+                CursorShape::Block => push_quad_inst(quads, cx, cy, w, ch, cc),
             }
         }
 
         // 4. QuickSelect overlay
         let mut qs_mono_tex = mono_tex;
         if let Some((qs_matches, typed_prefix)) = state.quick_select {
-            push_quad_inst(&mut scratch.quads, 0.0, 0.0, vw, vh, rgba_u8([0.0, 0.0, 0.0, 0.35]));
+            // On a light page the same shade would look like a different theme.
+            let shade = if theme.is_dark { 0.35 } else { 0.08 };
+            push_quad_inst(&mut scratch.quads, 0.0, 0.0, vw, vh, rgba_u8([0.0, 0.0, 0.0, shade]));
             let accent_sub = rgba_u8(theme.accent_subtle.to_f32_array());
             let ac = theme.accent.to_f32_array();
             let accent_u8 = rgba_u8([ac[0], ac[1], ac[2], 1.0]);
@@ -1069,10 +1085,22 @@ fn effective_fg(
     is_focused: bool,
     inactive_dim: f32,
 ) -> [u8; 3] {
-    let mut fg = cell.fg;
-    if cell.flags.dim() {
-        fg = mix_rgb(fg, cell.bg, 0.35);
+    let fg = if cell.flags.dim() { mix_rgb(cell.fg, cell.bg, 0.35) } else { cell.fg };
+    dimmed_fg(fg, theme, is_focused, inactive_dim)
+}
+
+/// Places a bitmap that covers a whole cell, at the cell's corner.
+fn glyph_at(entry: &AtlasEntry, x: f32, y: f32, color: [u8; 4]) -> GlyphInstance {
+    let (w, h) = (entry.width, entry.height);
+    GlyphInstance {
+        pos: [x, y],
+        size: [w as f32, h as f32],
+        uv_px: [entry.x as u16, entry.y as u16, w as u16, h as u16],
+        color,
     }
+}
+
+fn dimmed_fg(mut fg: [u8; 3], theme: &ThemePalette, is_focused: bool, inactive_dim: f32) -> [u8; 3] {
     if !is_focused && inactive_dim > 0.0 {
         let t = (inactive_dim * (theme.dim_fg_mix / 0.35)).clamp(0.0, 0.55);
         fg = mix_rgb(fg, [theme.shell.r, theme.shell.g, theme.shell.b], t);

@@ -255,6 +255,12 @@ guard = "smart"              # off | smart | always
 osc52 = "write_only"         # deny | write_only | allow
 block_window_queries = true
 sanitize_titles = true
+
+# Your own shortcuts. They take the keys away from whatever had them; "none" frees
+# the keys for the program in the terminal. Ctrl+Shift+/ lists all shortcuts.
+[keybindings.bindings]
+# "Ctrl+Shift+Enter" = "toggle_zoom"
+# "Ctrl+0" = "none"
 "##
     .to_string()
 }

@@ -1,20 +1,24 @@
 use crate::firewall::SecurityAndExtensionFilter;
 use crate::images::{ImageStore, DEFAULT_IMAGE_BUDGET_BYTES};
+use crate::keys::{self, KeyModes};
+use crate::prompt_move::LineMove;
 use crate::types::{
-    CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, Modifiers, PasteFlag,
-    PasteSafetyReport, PromptMark, QuickSelectKind, QuickSelectMatch, RenderSnapshot,
-    RowAnnotation, SearchMatch, SearchQuery, SemanticZoneTracker, TermKey, VtEvent,
+    CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, KeyInput, Modifiers,
+    MouseAction, MouseButton, MouseMode, PasteFlag, PasteSafetyReport, PromptMark, PromptRedraw, QuickSelectKind,
+    QuickSelectMatch, RenderSnapshot, RowAnnotation, SearchMatch, SearchQuery, SemanticZoneTracker,
+    TermControl, TermKey, VtEvent,
     CELL_META_DEFAULT_BG, CELL_META_HAS_HYPERLINK, CELL_META_HAS_ZEROWIDTH,
     CELL_META_SEARCH_CURRENT, CELL_META_SEARCH_MATCH, CELL_META_SELECTED,
 };
-use alacritty_terminal::event::{Event as AlacEvent, EventListener};
+use alacritty_terminal::event::{Event as AlacEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    CharsetIndex, Color, CursorShape as AlacCursorShape, NamedColor, Processor, Rgb, StandardCharset,
+    CharsetIndex, Color, CursorShape as AlacCursorShape, CursorStyle, Handler, NamedColor, Processor,
+    Rgb, StandardCharset,
 };
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
@@ -31,6 +35,9 @@ const MAX_ANNOTATIONS: usize = 1024;
 
 /// How far (in cells) a link or path is followed onto rows above and below.
 const MAX_WRAPPED_TOKEN: usize = 4096;
+
+/// How long an app may keep a half-drawn frame off the screen.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).expect("url regex"));
@@ -72,39 +79,54 @@ impl Dimensions for TermDimensions {
     }
 }
 
+/// Something the terminal library reported, in the order it happened.
+enum Bridged {
+    Event(VtEvent),
+    ColorQuery(usize, Arc<dyn Fn(Rgb) -> String + Sync + Send>),
+    PixelSizeQuery(Arc<dyn Fn(WindowSize) -> String + Sync + Send>),
+}
+
 #[derive(Clone, Default)]
-struct EventBridge {
-    pending: Arc<Mutex<Vec<VtEvent>>>,
+pub(crate) struct EventBridge {
+    pending: Arc<Mutex<Vec<Bridged>>>,
 }
 
 impl EventBridge {
-    fn drain(&self) -> Vec<VtEvent> {
-        let mut g = self.pending.lock().expect("vt event bridge poisoned");
-        std::mem::take(&mut *g)
+    fn push(&self, event: Bridged) {
+        self.pending.lock().expect("vt event bridge poisoned").push(event);
+    }
+
+    fn reply(&self, text: String) {
+        self.push(Bridged::Event(VtEvent::PtyWrite(text)));
+    }
+
+    fn drain(&self) -> Vec<Bridged> {
+        std::mem::take(&mut *self.pending.lock().expect("vt event bridge poisoned"))
     }
 }
 
 impl EventListener for EventBridge {
     fn send_event(&self, event: AlacEvent) {
-        let mapped = match event {
-            AlacEvent::Bell => Some(VtEvent::Bell),
-            AlacEvent::PtyWrite(s) => Some(VtEvent::PtyWrite(s)),
-            AlacEvent::Wakeup => Some(VtEvent::Wakeup),
-            AlacEvent::Title(t) => Some(VtEvent::TitleChanged(Some(t))),
-            AlacEvent::ResetTitle => Some(VtEvent::TitleChanged(None)),
-            _ => None,
-        };
-        if let Some(ev) = mapped {
-            self.pending
-                .lock()
-                .expect("vt event bridge poisoned")
-                .push(ev);
-        }
+        self.push(match event {
+            AlacEvent::Bell => Bridged::Event(VtEvent::Bell),
+            AlacEvent::PtyWrite(s) => Bridged::Event(VtEvent::PtyWrite(s)),
+            AlacEvent::Wakeup => Bridged::Event(VtEvent::Wakeup),
+            AlacEvent::Title(t) => Bridged::Event(VtEvent::TitleChanged(Some(t).filter(|t| !t.is_empty()))),
+            AlacEvent::ResetTitle => Bridged::Event(VtEvent::TitleChanged(None)),
+            AlacEvent::ColorRequest(index, format) => Bridged::ColorQuery(index, format),
+            AlacEvent::TextAreaSizeRequest(format) => Bridged::PixelSizeQuery(format),
+            _ => return,
+        });
     }
 }
 
+/// A place in the text that survives a change of width: how many lines of
+/// output (as printed, before wrapping) it is above the cursor's, and how many
+/// cells into that line.
+type TextPosition = (i32, usize);
+
 pub struct TerminalSession {
-    term: Term<EventBridge>,
+    pub(crate) term: Term<EventBridge>,
     processor: Processor,
     vte_tracker: VteTracker,
     events: EventBridge,
@@ -119,6 +141,8 @@ pub struct TerminalSession {
     /// Commands running at least this long get a duration note (0 = off).
     duration_threshold: Duration,
     command_started: Option<Instant>,
+    /// The cursor the shell uses, from before the running command changed it.
+    shells_cursor: Option<CursorStyle>,
     /// Note waiting for the next prompt to be printed.
     pending_note: Option<u32>,
     note_marker_open: bool,
@@ -126,7 +150,33 @@ pub struct TerminalSession {
     notes: HashMap<u32, (String, bool)>,
     input_start: Option<(i32, usize)>,
     at_prompt: bool,
+    prompt_redraw: PromptRedraw,
     last_executed_command: Option<String>,
+    /// The command as the shell itself spelled it, when it does.
+    announced_command: Option<String>,
+    /// Where the text being edited starts: after the last continuation prompt.
+    pub(crate) edit_start: Option<(i32, usize)>,
+    /// Continuation prompts inside the current input: line and columns.
+    continuations: Vec<(i32, usize, usize)>,
+    term_config: TermConfig,
+    theme: Option<ThemePalette>,
+    cell_px: (u16, u16),
+    /// Last character written by the fast path, which the parser hasn't seen.
+    last_bulk: Option<u8>,
+    /// First cell of the top screen row, to tell how far output scrolled.
+    scroll_anchor: usize,
+    /// Prompt marks and images while an app covers the main screen.
+    parked: Option<Vec<TextPosition>>,
+    resized_while_parked: bool,
+    sync_started: Option<Instant>,
+    /// A redraw was due while a frame was being drawn.
+    frame_missed: bool,
+    held_frame: Option<Box<RenderSnapshot>>,
+    color_scheme_updates: bool,
+    modify_other_keys: u8,
+    pub(crate) line_move: Option<LineMove>,
+    /// The shell itself moves between lines on Ctrl+Up / Ctrl+Down (fish).
+    pub(crate) shell_moves_lines: bool,
 }
 
 impl TerminalSession {
@@ -144,10 +194,11 @@ impl TerminalSession {
         let mut tcfg = TermConfig::default();
         tcfg.scrolling_history = scrollback_lines;
         tcfg.osc52 = alacritty_terminal::term::Osc52::Disabled;
+        tcfg.kitty_keyboard = true;
 
         let events = EventBridge::default();
-        let term = Term::new(tcfg, &dims, events.clone());
-        Self {
+        let term = Term::new(tcfg.clone(), &dims, events.clone());
+        let mut session = Self {
             term,
             processor: Processor::new(),
             vte_tracker: VteTracker::new(),
@@ -162,13 +213,329 @@ impl TerminalSession {
             dirty: true,
             duration_threshold: Duration::from_secs(3),
             command_started: None,
+            shells_cursor: None,
             pending_note: None,
             note_marker_open: false,
             next_note_id: 1,
             notes: HashMap::new(),
             input_start: None,
             at_prompt: false,
+            prompt_redraw: PromptRedraw::All,
             last_executed_command: None,
+            announced_command: None,
+            edit_start: None,
+            continuations: Vec::new(),
+            term_config: tcfg,
+            theme: None,
+            cell_px: (0, 0),
+            last_bulk: None,
+            scroll_anchor: 0,
+            parked: None,
+            resized_while_parked: false,
+            sync_started: None,
+            frame_missed: false,
+            held_frame: None,
+            color_scheme_updates: false,
+            modify_other_keys: 0,
+            line_move: None,
+            shell_moves_lines: false,
+        };
+        session.scroll_anchor = session.row_address(0);
+        session
+    }
+
+    /// Tells the session the colours in use, which apps may ask for. Returns
+    /// what to send to an app that wants to hear about light/dark changes.
+    #[must_use]
+    pub fn set_theme(&mut self, theme: &ThemePalette) -> Option<String> {
+        let was_dark = self.theme.as_ref().map(|t| t.is_dark);
+        self.theme = Some(theme.clone());
+        self.dirty = true;
+        (self.color_scheme_updates && was_dark.is_some_and(|d| d != theme.is_dark))
+            .then(|| color_scheme_report(theme.is_dark))
+    }
+
+    /// The cursor to show until an app picks its own.
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blinking: bool) {
+        let shape = match shape {
+            CursorShape::Block => AlacCursorShape::Block,
+            CursorShape::Underline => AlacCursorShape::Underline,
+            CursorShape::Beam => AlacCursorShape::Beam,
+            CursorShape::HollowBlock => AlacCursorShape::HollowBlock,
+            CursorShape::Hidden => AlacCursorShape::Hidden,
+        };
+        let style = CursorStyle { shape, blinking };
+        if self.term_config.default_cursor_style != style {
+            self.term_config.default_cursor_style = style;
+            self.term.set_options(self.term_config.clone());
+            // Setting options repeats the title, which hasn't changed.
+            self.events.drain();
+            self.dirty = true;
+        }
+    }
+
+    pub fn cursor_blinks(&self) -> bool {
+        self.term.cursor_style().blinking
+    }
+
+    /// Size of a cell in pixels, for apps that draw images.
+    pub fn set_cell_size(&mut self, width: u16, height: u16) {
+        self.cell_px = (width, height);
+        self.images.set_cell_size(width, height);
+    }
+
+    /// Whether an app is in the middle of drawing a frame. The screen should
+    /// keep showing what it shows until that is over (or takes too long).
+    pub fn is_frame_incomplete(&self) -> bool {
+        self.sync_started.is_some_and(|t| t.elapsed() < SYNC_TIMEOUT)
+    }
+
+    /// For a redraw that is due while a frame is incomplete: the last whole frame
+    /// if there is a newer one than on screen, else how long to wait at most.
+    pub fn take_held_frame(&mut self) -> Result<RenderSnapshot, Duration> {
+        if let Some(frame) = self.held_frame.take() {
+            return Ok(*frame);
+        }
+        self.frame_missed = true;
+        let elapsed = self.sync_started.map_or(SYNC_TIMEOUT, |t| t.elapsed());
+        Err(SYNC_TIMEOUT.saturating_sub(elapsed) + Duration::from_millis(1))
+    }
+
+    fn on_control(&mut self, control: TermControl) {
+        match control {
+            TermControl::SyncBegin => {
+                // An app drawing frames back to back would never leave a gap to
+                // redraw in: keep the finished frame for the redraw that is due.
+                if self.frame_missed && self.dirty && self.sync_started.is_none() {
+                    if let Some(theme) = &self.theme {
+                        self.held_frame = Some(Box::new(self.snapshot(theme, None, None)));
+                    }
+                }
+                self.frame_missed = false;
+                self.sync_started = Some(Instant::now());
+            }
+            TermControl::SyncEnd => {
+                self.sync_started = None;
+                self.dirty = true;
+            }
+            TermControl::AltScreenEnter => {
+                if !self.is_alt_screen() {
+                    self.parked = Some(self.text_positions());
+                    self.resized_while_parked = false;
+                }
+            }
+            TermControl::AltScreenLeave => self.unpark(),
+            TermControl::ColorSchemeUpdates(on) => self.color_scheme_updates = on,
+            TermControl::QueryColorScheme => {
+                let dark = self.theme.as_ref().is_none_or(|t| t.is_dark);
+                self.events.reply(color_scheme_report(dark));
+            }
+            TermControl::QueryVersion => {
+                self.events.reply(format!("\x1bP>|zenterm({})\x1b\\", env!("CARGO_PKG_VERSION")));
+            }
+            TermControl::ModifyOtherKeys(level) => self.modify_other_keys = level.min(2),
+            TermControl::QueryModifyOtherKeys => {
+                self.events.reply(format!("\x1b[>4;{}m", self.modify_other_keys));
+            }
+            TermControl::QueryMode(mode) => {
+                let on = match mode {
+                    2026 => self.sync_started.is_some(),
+                    _ => self.color_scheme_updates,
+                };
+                self.events.reply(format!("\x1b[?{mode};{}$y", if on { 1 } else { 2 }));
+            }
+            TermControl::QueryCellSize => {
+                let (w, h) = self.cell_px;
+                if w > 0 && h > 0 {
+                    self.events.reply(format!("\x1b[6;{h};{w}t"));
+                }
+            }
+            TermControl::ShellMovesLines(on) => self.shell_moves_lines = on,
+            TermControl::FullReset => {
+                self.sync_started = None;
+                self.color_scheme_updates = false;
+                self.modify_other_keys = 0;
+                self.parked = None;
+                self.zones.zones.clear();
+                self.images.clear();
+                self.forget_input();
+                self.at_prompt = false;
+                self.note_marker_open = false;
+                self.scroll_anchor = self.row_address(0);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Undoes what an app that crashed or was killed left behind, so that the
+    /// mouse and keys don't type garbage at the prompt.
+    fn reset_leftover_modes(&mut self) {
+        self.sync_started = None;
+        self.modify_other_keys = 0;
+        self.color_scheme_updates = false;
+        let mode = *self.term.mode();
+        if self.is_alt_screen() {
+            return;
+        }
+        let mut reset = String::new();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            reset += "\x1b[?1000;1002;1003l";
+        }
+        if mode.contains(TermMode::FOCUS_IN_OUT) {
+            reset += "\x1b[?1004l";
+        }
+        if mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
+            reset += "\x1b[<65535u\x1b[=0u";
+            self.firewall.forget_keyboard_modes();
+        }
+        if mode.contains(TermMode::APP_CURSOR) {
+            reset += "\x1b[?1l";
+        }
+        if mode.contains(TermMode::APP_KEYPAD) {
+            reset += "\x1b>";
+        }
+        if !mode.contains(TermMode::SHOW_CURSOR) {
+            reset += "\x1b[?25h";
+        }
+        // Editors leave their own cursor shape.
+        let style = self.term.cursor_style();
+        if let Some(shells) = self.shells_cursor.take().filter(|s| *s != style) {
+            let number = match shells.shape {
+                _ if shells == self.term_config.default_cursor_style => 0,
+                AlacCursorShape::Underline => 4,
+                AlacCursorShape::Beam => 6,
+                _ => 2,
+            };
+            let blinks = u8::from(shells.blinking && number > 0);
+            reset += &format!("\x1b[{} q", number - blinks);
+        }
+        if !reset.is_empty() {
+            self.processor.advance(&mut self.term, reset.as_bytes());
+        }
+    }
+
+    fn forget_input(&mut self) {
+        self.input_start = None;
+        self.edit_start = None;
+        self.continuations.clear();
+        self.line_move = None;
+    }
+
+    pub(crate) fn is_at_prompt(&self) -> bool {
+        self.at_prompt
+    }
+
+    /// Whether a shell is waiting for a command and said where it is typed.
+    pub fn has_prompt_mark(&self) -> bool {
+        self.at_prompt && self.input_start.is_some()
+    }
+
+    /// Where a grid row's cells are in memory. Rows keep their memory when they
+    /// scroll, which tells how far they went.
+    fn row_address(&self, line: i32) -> usize {
+        std::ptr::from_ref(&self.term.grid()[Line(line)][Column(0)]) as usize
+    }
+
+    /// Every remembered place in the output, as (line, column).
+    fn for_each_position(&mut self, mut f: impl FnMut(&mut i32, &mut usize)) {
+        for z in &mut self.zones.zones {
+            f(&mut z.prompt_line, &mut 0);
+            if let Some(l) = &mut z.command_line {
+                f(l, &mut z.command_col);
+            }
+            if let Some(l) = &mut z.output_start_line {
+                f(l, &mut 0);
+            }
+            if let Some(l) = &mut z.finished_line {
+                f(l, &mut 0);
+            }
+            if let Some((l, c)) = &mut z.output_end {
+                f(l, c);
+            }
+        }
+        for (l, c) in [&mut self.input_start, &mut self.edit_start].into_iter().flatten() {
+            f(l, c);
+        }
+        for (l, from, _) in &mut self.continuations {
+            f(l, from);
+        }
+        self.images.for_each_anchor(|l| f(l, &mut 0));
+    }
+
+    /// First row of every line of output, bottom to top, split at the cursor's
+    /// line: (that line and those above it, those below it).
+    fn line_starts(&self) -> (Vec<i32>, Vec<i32>) {
+        let grid = self.term.grid();
+        let last = self.term.last_column();
+        let (top, bottom) = self.topmost_and_bottommost();
+        let starts = |line: i32| line == top || !grid[Line(line - 1)][last].flags.contains(Flags::WRAPLINE);
+        let cursor = grid.cursor.point.line.0;
+        let above: Vec<i32> = (top..=cursor).rev().filter(|&l| starts(l)).collect();
+        let below = (cursor + 1..=bottom).filter(|&l| starts(l)).collect();
+        (above, below)
+    }
+
+    fn text_positions(&mut self) -> Vec<TextPosition> {
+        let (above, below) = self.line_starts();
+        let cols = self.term.columns();
+        let mut out = Vec::new();
+        self.for_each_position(|&mut line, &mut col| {
+            // `above` runs downwards in line numbers.
+            let up = above.partition_point(|&start| start > line);
+            let (n, start) = if below.first().is_some_and(|&b| line >= b) {
+                let down = below.partition_point(|&start| start <= line);
+                (-(down as i32), below[down - 1])
+            } else {
+                (up as i32, above.get(up).copied().unwrap_or(line))
+            };
+            out.push((n, (line - start).max(0) as usize * cols + col));
+        });
+        out
+    }
+
+    fn restore_text_positions(&mut self, positions: &[TextPosition]) {
+        let (above, below) = self.line_starts();
+        let cols = self.term.columns();
+        let mut next = positions.iter();
+        self.for_each_position(|line, col| {
+            let Some(&(n, offset)) = next.next() else { return };
+            let start = if n >= 0 {
+                above.get(n as usize)
+            } else {
+                below.get((-n - 1) as usize)
+            };
+            // A line that no longer exists goes out of range and is dropped.
+            *line = start.map_or(i32::MIN / 2, |s| s + (offset / cols) as i32);
+            *col = offset % cols;
+        });
+        self.prune_positions();
+    }
+
+    /// Forgets places that have left the scrollback.
+    fn prune_positions(&mut self) {
+        let top = self.term.topmost_line().0;
+        self.zones.shift_lines(0, top);
+        self.images.shift_lines(0, top);
+        if self.input_start.is_some_and(|(l, _)| l < top) {
+            self.input_start = None;
+        }
+        if self.edit_start.is_some_and(|(l, _)| l < top) {
+            self.edit_start = None;
+        }
+        self.continuations.retain(|c| c.0 >= top);
+    }
+
+    /// The main screen is back after a full-screen app.
+    fn unpark(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        self.images.leave_alt_screen();
+        if let Some(positions) = self.parked.take() {
+            if self.resized_while_parked {
+                self.restore_text_positions(&positions);
+                self.scroll_anchor = self.row_address(0);
+            }
         }
     }
 
@@ -181,18 +548,31 @@ impl TerminalSession {
     /// and anchor a duration note to the prompt that follows a long-running one.
     fn on_prompt_mark(&mut self, mark: PromptMark) {
         match mark {
+            // fish marks it too, next to our own integration.
+            PromptMark::CommandExecuted if !self.at_prompt && self.command_started.is_some() => {
+                self.announced_command = None;
+            }
             PromptMark::CommandExecuted => {
                 self.close_note_marker();
-                if let Some(cmd) = self.extract_executed_command() {
-                    self.last_executed_command = Some(cmd);
+                let cmd = match self.announced_command.take() {
+                    Some(cmd) => {
+                        let cmd = cmd.trim_end().to_string();
+                        Some(cmd).filter(|c| !c.is_empty() && !c.starts_with(char::is_whitespace))
+                    }
+                    None => self.extract_executed_command(),
+                };
+                if cmd.is_some() {
+                    self.last_executed_command = cmd;
                 }
                 self.at_prompt = false;
-                self.input_start = None;
+                self.forget_input();
                 self.command_started = Some(Instant::now());
+                self.shells_cursor = Some(self.term.cursor_style());
             }
             PromptMark::CommandFinished { exit_code } => {
                 self.at_prompt = false;
-                self.input_start = None;
+                self.forget_input();
+                self.reset_leftover_modes();
                 let Some(started) = self.command_started.take() else {
                     return;
                 };
@@ -215,22 +595,34 @@ impl TerminalSession {
                 self.notes.insert(id, (text, failed));
                 self.pending_note = Some(id);
             }
-            PromptMark::PromptStart => {
+            PromptMark::PromptStart(redraw) => {
                 self.at_prompt = false;
-                self.input_start = None;
+                self.prompt_redraw = redraw;
+                self.forget_input();
                 // Several integrations may each mark the same prompt (e.g.
                 // WezTerm's plus ours): only a new note replaces the marker.
                 if let Some(id) = self.pending_note.take() {
-                    self.close_note_marker();
-                    let open = format!("\x1b]8;id={MARK_ID_PREFIX}{id};{MARK_SCHEME}{id}\x07");
-                    self.processor.advance(&mut self.term, open.as_bytes());
-                    self.note_marker_open = true;
+                    self.open_note_marker(id);
                 }
             }
             PromptMark::CommandInputStart => {
                 let pt = self.term.grid().cursor.point;
                 self.input_start = Some((pt.line.0, pt.column.0));
+                self.edit_start = self.input_start;
+                self.continuations.clear();
                 self.at_prompt = true;
+            }
+            PromptMark::ContinuationStart => {
+                let pt = self.term.grid().cursor.point;
+                self.continuations.retain(|c| c.0 < pt.line.0);
+                self.continuations.push((pt.line.0, pt.column.0, pt.column.0));
+            }
+            PromptMark::ContinuationEnd => {
+                let pt = self.term.grid().cursor.point;
+                if let Some(last) = self.continuations.last_mut().filter(|c| c.0 == pt.line.0) {
+                    last.2 = pt.column.0;
+                }
+                self.edit_start = Some((pt.line.0, pt.column.0));
             }
         }
     }
@@ -246,6 +638,13 @@ impl TerminalSession {
                 .hyperlink()
                 .is_some_and(|h| h.id() == id && h.uri().starts_with(MARK_SCHEME))
         })
+    }
+
+    fn open_note_marker(&mut self, id: u32) {
+        self.close_note_marker();
+        let open = format!("\x1b]8;id={MARK_ID_PREFIX}{id};{MARK_SCHEME}{id}\x07");
+        self.processor.advance(&mut self.term, open.as_bytes());
+        self.note_marker_open = true;
     }
 
     fn close_note_marker(&mut self) {
@@ -313,18 +712,44 @@ impl TerminalSession {
                         }
                         self.on_prompt_mark(*mark);
                     }
+                    VtEvent::Control(control) => {
+                        self.on_control(*control);
+                        continue;
+                    }
+                    VtEvent::CommandLine(cmd) => {
+                        self.announced_command = Some(cmd.clone());
+                        continue;
+                    }
+                    // The terminal reports these itself, also when they come from
+                    // a restored title or an app's reset.
+                    VtEvent::Bell | VtEvent::TitleChanged(_) => continue,
                     VtEvent::HyperlinkStart { id, uri } => {
                         self.hyperlinks.record(id.clone(), uri.clone());
                     }
                     VtEvent::KittyGraphicsChunk(payload) => {
                         let pt = self.term.grid().cursor.point;
-                        self.images.handle_kitty_chunk(payload, pt.line.0, pt.column.0);
+                        let alt = self.is_alt_screen();
+                        let result = self.images.handle_kitty_chunk(payload, pt.line.0, pt.column.0, alt);
+                        if let Some(reply) = result.reply {
+                            self.events.reply(reply);
+                        }
+                        if let Some((cols, rows)) = result.advance {
+                            self.advance_and_shift_zones(&b"\n".repeat(rows.saturating_sub(1)));
+                            let col = (pt.column.0 + cols).min(self.term.columns() - 1);
+                            self.advance_and_shift_zones(format!("\x1b[{}G", col + 1).as_bytes());
+                        }
                         self.dirty = true;
+                        continue;
                     }
                     VtEvent::SixelPayload(payload) => {
                         let pt = self.term.grid().cursor.point;
-                        self.images.handle_sixel(payload, pt.line.0, pt.column.0);
+                        let alt = self.is_alt_screen();
+                        if let Some(rows) = self.images.handle_sixel(payload, pt.line.0, pt.column.0, alt) {
+                            // The text goes on below the picture, not over it.
+                            self.advance_and_shift_zones(&b"\n".repeat(rows.saturating_sub(1)));
+                        }
                         self.dirty = true;
+                        continue;
                     }
                     _ => {}
                 }
@@ -338,11 +763,41 @@ impl TerminalSession {
         self.firewall_scratch = scratch;
         self.events_buf = positioned;
 
-        let mut bridge_events = self.events.drain();
-        if !bridge_events.is_empty() {
-            out_events.append(&mut bridge_events);
+        for event in self.events.drain() {
+            out_events.extend(match event {
+                Bridged::Event(ev) => Some(ev),
+                Bridged::ColorQuery(index, format) => {
+                    self.color_for_query(index).map(|c| VtEvent::PtyWrite(format(c)))
+                }
+                Bridged::PixelSizeQuery(format) => (self.cell_px.0 > 0).then(|| {
+                    VtEvent::PtyWrite(format(WindowSize {
+                        num_lines: self.term.screen_lines() as u16,
+                        num_cols: self.term.columns() as u16,
+                        cell_width: self.cell_px.0,
+                        cell_height: self.cell_px.1,
+                    }))
+                }),
+            });
         }
         out_events
+    }
+
+    /// The colour an app asked for: one it set itself, or the theme's.
+    fn color_for_query(&self, index: usize) -> Option<Rgb> {
+        if index < alacritty_terminal::term::color::COUNT {
+            if let Some(rgb) = self.term.colors()[index] {
+                return Some(rgb);
+            }
+        }
+        let theme = self.theme.as_ref()?;
+        let [r, g, b] = match index {
+            0..=255 => indexed_256_color(index as u8, theme),
+            _ if index == NamedColor::Foreground as usize => rgb_arr(theme.fg),
+            _ if index == NamedColor::Background as usize => rgb_arr(theme.bg),
+            _ if index == NamedColor::Cursor as usize => rgb_arr(theme.cursor),
+            _ => return None,
+        };
+        Some(Rgb { r, g, b })
     }
 
     fn advance_and_shift_zones(&mut self, mut bytes: &[u8]) {
@@ -366,26 +821,57 @@ impl TerminalSession {
         self.advance_raw(bytes);
     }
 
-    fn advance_raw(&mut self, bytes: &[u8]) {
+    fn advance_raw(&mut self, mut bytes: &[u8]) {
+        // A row scrolled so far that its memory is used again can't be followed:
+        // take output that long in pieces.
+        let most_lines = self.term_config.scrolling_history.max(self.term.screen_lines());
+        while bytes.len() > most_lines {
+            let Some(end) = memchr::memchr_iter(b'\n', bytes).nth(most_lines - 1) else {
+                break;
+            };
+            self.advance_tracked(&bytes[..=end]);
+            bytes = &bytes[end + 1..];
+        }
+        self.advance_tracked(bytes);
+    }
+
+    fn advance_tracked(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let prev_history = self.term.grid().history_size() as i32;
+        let had_history = self.term.grid().history_size();
+        let was_alt = self.is_alt_screen();
         self.advance_term_fast(bytes);
-        let new_history = self.term.grid().history_size() as i32;
-        let delta = new_history - prev_history;
-        if delta > 0 {
-            let min_line = self.term.topmost_line().0;
-            self.zones.shift_lines(delta, min_line);
-            self.images.shift_lines(delta, min_line);
-            if let Some((ref mut line, _)) = self.input_start {
-                *line -= delta;
-                if *line < min_line {
-                    self.input_start = None;
-                }
-            }
-        }
         self.dirty = true;
+        if self.is_alt_screen() {
+            return;
+        }
+        let history = self.term.grid().history_size();
+        // (After a full-screen app the main screen's history is as it was, and
+        // what `had_history` counted is something else.)
+        let grown = if was_alt { 0 } else { history.saturating_sub(had_history) };
+        let anchor = self.scroll_anchor;
+        let at_anchor = |lines: usize| self.row_address(-(lines as i32)) == anchor;
+        let scrolled = if at_anchor(grown) {
+            grown
+        } else {
+            (0..=history).find(|&n| at_anchor(n)).unwrap_or(grown)
+        };
+        if scrolled > 0 {
+            let (delta, top) = (scrolled as i32, self.term.topmost_line().0);
+            self.zones.shift_lines(delta, top);
+            self.images.shift_lines(delta, top);
+            for (line, _) in [&mut self.input_start, &mut self.edit_start].into_iter().flatten() {
+                *line -= delta;
+            }
+            for c in &mut self.continuations {
+                c.0 -= delta;
+            }
+            self.prune_positions();
+        } else if !was_alt && history < had_history {
+            self.prune_positions();
+        }
+        self.scroll_anchor = self.row_address(0);
     }
 
     fn advance_term_fast(&mut self, bytes: &[u8]) {
@@ -431,6 +917,7 @@ impl TerminalSession {
                             }
                             grid.cursor.point.column.0 += n;
                             i += n;
+                            self.last_bulk = Some(bytes[i - 1]);
                             continue;
                         }
                     }
@@ -443,6 +930,17 @@ impl TerminalSession {
                         j += 1;
                     }
                     if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                        // "Repeat the last character": the parser doesn't know
+                        // what the fast path wrote.
+                        if let (b'b', Some(last)) = (bytes[j], self.last_bulk) {
+                            let count = std::str::from_utf8(&bytes[i + 2..j]).unwrap_or("0");
+                            let count = if count.is_empty() { Ok(1) } else { count.parse::<u16>() };
+                            for _ in 0..count.map_or(0, |n| n.max(1)) {
+                                self.term.input(last as char);
+                            }
+                            i = j + 1;
+                            continue;
+                        }
                         self.processor.advance(&mut self.term, &bytes[i..=j]);
                         i = j + 1;
                         continue;
@@ -461,6 +959,9 @@ impl TerminalSession {
                         }
                         if i > start && bytes[i] == 0x1B && i + 2 < bytes.len() && bytes[i + 1] == b'[' {
                             break;
+                        }
+                        if bytes[i] >= 0x20 {
+                            self.last_bulk = None;
                         }
                     }
                     self.vte_tracker.advance_byte(bytes[i]);
@@ -501,9 +1002,65 @@ impl TerminalSession {
             cols: cols.max(2) as usize,
             rows: rows.max(2) as usize,
         };
+        let note = if dims.cols == self.term.columns() { None } else { self.clear_prompt_to_redraw() };
+        let positions = if self.is_alt_screen() {
+            // The main screen is out of reach; its marks are sorted out later.
+            self.resized_while_parked = true;
+            None
+        } else {
+            Some(self.text_positions())
+        };
         self.term.resize(dims);
-        self.input_start = None;
+        if let Some(positions) = positions {
+            self.restore_text_positions(&positions);
+            self.scroll_anchor = self.row_address(0);
+        }
+        if let Some(id) = note {
+            self.open_note_marker(id);
+        }
+        self.held_frame = None;
         self.dirty = true;
+    }
+
+    /// Blanks the prompt before the width changes. The shell is about to draw it
+    /// again, starting as many rows above the cursor as it had used at the old
+    /// width. Were those rows re-wrapped, it would start in the wrong one and
+    /// wipe out output above the prompt, or leave parts of the old one behind.
+    /// Returns the note that was shown next to the prompt.
+    fn clear_prompt_to_redraw(&mut self) -> Option<u32> {
+        if !self.at_prompt || self.is_alt_screen() {
+            return None;
+        }
+        let first = match self.prompt_redraw {
+            PromptRedraw::Nothing => return None,
+            PromptRedraw::All => self.zones.zones.last()?.prompt_line,
+            PromptRedraw::LastLine => self.edit_start?.0,
+        };
+        let (top, last_col) = (self.term.topmost_line().0, self.term.last_column());
+        let cursor = self.term.grid().cursor.point.line.0;
+        if !(top..=cursor).contains(&first) {
+            return None;
+        }
+        let mut start = first;
+        while start > top && self.term.grid()[Line(start - 1)][last_col].flags.contains(Flags::WRAPLINE) {
+            start -= 1;
+        }
+        let row = &self.term.grid()[Line(start)];
+        let note = (0..self.term.columns()).find_map(|c| {
+            let link = row[Column(c)].hyperlink()?;
+            link.uri().strip_prefix(MARK_SCHEME)?.parse().ok()
+        });
+        let columns = self.term.columns();
+        let grid = self.term.grid_mut();
+        for line in start..grid.screen_lines() as i32 {
+            for col in 0..columns {
+                grid[Line(line)][Column(col)] = Cell::default();
+            }
+        }
+        // Shells return to the first column before anything else.
+        grid.cursor.point.column = Column(0);
+        grid.cursor.input_needs_wrap = false;
+        note
     }
 
     pub fn is_alt_screen(&self) -> bool {
@@ -567,6 +1124,9 @@ impl TerminalSession {
             let mut seg = String::new();
             for c in c0..c1 {
                 let cell = &row[Column(c)];
+                if self.in_continuation_prompt(l, c) {
+                    continue;
+                }
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                     || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 {
@@ -587,6 +1147,10 @@ impl TerminalSession {
             return None;
         }
         Some((cur_line as usize, cur_col, typed))
+    }
+
+    fn in_continuation_prompt(&self, line: i32, col: usize) -> bool {
+        self.continuations.iter().any(|&(l, from, to)| l == line && (from..to).contains(&col))
     }
 
     /// Whether anything is typed at the prompt, wherever the cursor is in it.
@@ -629,6 +1193,9 @@ impl TerminalSession {
             let mut seg = String::with_capacity(cols.saturating_sub(c0));
             for c in c0..cols {
                 let cell = &row[Column(c)];
+                if self.in_continuation_prompt(l, c) {
+                    continue;
+                }
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                     || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 {
@@ -917,7 +1484,7 @@ impl TerminalSession {
 
     pub fn clear_scrollback(&mut self) {
         self.term.grid_mut().clear_history();
-        self.zones.zones.clear();
+        self.prune_positions();
         self.dirty = true;
     }
 
@@ -933,11 +1500,18 @@ impl TerminalSession {
             let row = &grid[Line(l)];
             let mut line_str = String::with_capacity(cols);
             let mut wrapped = false;
+            // A tab already stands for the blanks up to the next stop.
+            let mut after_tab = false;
             for c_idx in 0..cols {
                 let cell = &row[Column(c_idx)];
                 if c_idx + 1 == cols && cell.flags.contains(Flags::WRAPLINE) {
                     wrapped = true;
                 }
+                after_tab &= cell.c == ' ' && c_idx % 8 != 0;
+                if after_tab {
+                    continue;
+                }
+                after_tab = cell.c == '\t';
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                     || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 {
@@ -998,9 +1572,12 @@ impl TerminalSession {
         out.zerowidth_spans.clear();
         out.hyperlinks.clear();
         out.hyperlink_cells.clear();
+        out.underline_colors.clear();
         out.annotations.clear();
 
-        let mut edge_bg: Option<[u8; 3]> = None;
+        let mut contrast = ContrastFixer::new(theme.minimum_contrast);
+        // Many programs pick pale shades for a dark background without asking.
+        let light = luminance([theme.bg.r, theme.bg.g, theme.bg.b]) > 0.5;
 
         // Search matches are produced in line order; look up each viewport
         // line's matches once instead of scanning all matches per cell.
@@ -1025,8 +1602,11 @@ impl TerminalSession {
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
             }
-            if alt_screen && !default_bg && (row == 0 || col == 0 || row + 1 == rows || col + 1 == cols) {
-                edge_bg.get_or_insert(bg);
+            // A tab leaves itself in the cell it started from.
+            let c = if cell.c.is_control() { ' ' } else { cell.c };
+            let pale = light && matches!(cell.fg, Color::Indexed(16..));
+            if c != ' ' && (!default_bg || pale || contrast.always) && is_text(c) {
+                fg = contrast.fix(fg, bg, !matches!((cell.fg, cell.bg), (Color::Spec(_), _) | (_, Color::Spec(_))));
             }
 
             // A wide character is highlighted whole, whichever half is selected.
@@ -1122,6 +1702,10 @@ impl TerminalSession {
                 }
             }
 
+            if let Some(color) = cell.underline_color() {
+                out.underline_colors.push((cell_idx, resolve_color(color, theme, content.colors, true)));
+            }
+
             let mut fbits = 0u16;
             let cf = cell.flags;
             if cf.contains(Flags::BOLD) { fbits |= CellFlags::BOLD; }
@@ -1139,7 +1723,7 @@ impl TerminalSession {
             if cf.contains(Flags::WIDE_CHAR_SPACER) { fbits |= CellFlags::WIDE_CHAR_SPACER; }
 
             out.cells.push(CellSnapshot {
-                c: cell.c,
+                c,
                 col: col as u16,
                 row: row as u16,
                 flags: CellFlags(fbits),
@@ -1167,14 +1751,15 @@ impl TerminalSession {
         out.cursor = CursorSnapshot {
             col: content.cursor.point.column.0,
             row: cursor_vp_line.max(0) as usize,
+            color: content.colors[NamedColor::Cursor].map(|Rgb { r, g, b }| [r, g, b]),
             shape: cursor_shape,
             visible: cursor_visible,
         };
         out.display_offset = display_offset;
         out.history_size = history_size;
         out.alt_screen = alt_screen;
-        out.edge_bg = edge_bg;
-        out.images = self.images.visible_images(display_offset, rows);
+        out.edge_bg = if alt_screen { common_edge_bg(&out.cells, cols, rows) } else { None };
+        out.images = self.images.visible_images(display_offset, rows, alt_screen);
     }
 
     /// Finds every match in the scrollback and on the screen, in order. Rows the
@@ -1443,7 +2028,7 @@ impl TerminalSession {
             }
         };
 
-        let preview_lines: Vec<String> = lines.iter().take(8).map(|s| (*s).to_string()).collect();
+        let preview_lines: Vec<String> = lines.iter().take(8).map(|l| preview_line(l)).collect();
         let remaining_lines = lines.len().saturating_sub(8);
 
         PasteSafetyReport {
@@ -1505,96 +2090,57 @@ impl TerminalSession {
     }
 
     pub fn encode_key(&self, key: TermKey, mods: Modifiers) -> Option<Vec<u8>> {
-        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
-        let mod_param = 1
-            + u8::from(mods.shift)
-            + (u8::from(mods.alt) * 2)
-            + (u8::from(mods.ctrl) * 4);
+        self.encode_key_input(&KeyInput::new(key, mods))
+    }
 
-        let seq = match key {
-            TermKey::Char(ch) => {
-                if mods.ctrl && ch.is_ascii() {
-                    let lower = ch.to_ascii_lowercase();
-                    let ctrl_byte = match lower {
-                        '@' | ' ' => Some(0x00),
-                        'a'..='z' => Some((lower as u8) - b'a' + 1),
-                        '[' => Some(0x1B),
-                        '\\' => Some(0x1C),
-                        ']' => Some(0x1D),
-                        '^' => Some(0x1E),
-                        '_' => Some(0x1F),
-                        '?' => Some(0x7F),
-                        _ => None,
-                    };
-                    if let Some(b) = ctrl_byte {
-                        let mut v = Vec::new();
-                        if mods.alt {
-                            v.push(0x1B);
-                        }
-                        v.push(b);
-                        return Some(v);
-                    }
-                }
-                let mut v = Vec::new();
-                if mods.alt {
-                    v.push(0x1B);
-                }
-                let mut buf = [0u8; 4];
-                v.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                return Some(v);
-            }
-            TermKey::Enter => {
-                if mods.alt {
-                    b"\x1b\r".to_vec()
-                } else {
-                    b"\r".to_vec()
-                }
-            }
-            TermKey::Tab => {
-                if mods.shift {
-                    b"\x1b[Z".to_vec()
-                } else {
-                    b"\t".to_vec()
-                }
-            }
-            TermKey::BackTab => b"\x1b[Z".to_vec(),
-            TermKey::Backspace => {
-                if mods.alt {
-                    b"\x1b\x7f".to_vec()
-                } else if mods.ctrl {
-                    b"\x08".to_vec()
-                } else {
-                    b"\x7f".to_vec()
-                }
-            }
-            TermKey::Escape => b"\x1b".to_vec(),
-            TermKey::Up => csi_cursor_key(b'A', mod_param, app_cursor),
-            TermKey::Down => csi_cursor_key(b'B', mod_param, app_cursor),
-            TermKey::Right => csi_cursor_key(b'C', mod_param, app_cursor),
-            TermKey::Left => csi_cursor_key(b'D', mod_param, app_cursor),
-            TermKey::Home => csi_cursor_key(b'H', mod_param, app_cursor),
-            TermKey::End => csi_cursor_key(b'F', mod_param, app_cursor),
-            TermKey::Insert => csi_tilde_key(2, mod_param),
-            TermKey::Delete => csi_tilde_key(3, mod_param),
-            TermKey::PageUp => csi_tilde_key(5, mod_param),
-            TermKey::PageDown => csi_tilde_key(6, mod_param),
-            TermKey::F(n) => match n {
-                1 => csi_ss3_or_mod(b'P', mod_param),
-                2 => csi_ss3_or_mod(b'Q', mod_param),
-                3 => csi_ss3_or_mod(b'R', mod_param),
-                4 => csi_ss3_or_mod(b'S', mod_param),
-                5 => csi_tilde_key(15, mod_param),
-                6 => csi_tilde_key(17, mod_param),
-                7 => csi_tilde_key(18, mod_param),
-                8 => csi_tilde_key(19, mod_param),
-                9 => csi_tilde_key(20, mod_param),
-                10 => csi_tilde_key(21, mod_param),
-                11 => csi_tilde_key(23, mod_param),
-                12 => csi_tilde_key(24, mod_param),
-                _ => return None,
-            },
-        };
-        Some(seq)
+    /// The bytes the running app expects for a key, or `None` if it gets nothing.
+    pub fn encode_key_input(&self, input: &KeyInput) -> Option<Vec<u8>> {
+        keys::encode(
+            input,
+            KeyModes { term: *self.term.mode(), modify_other_keys: self.modify_other_keys },
+        )
+    }
+
+    /// Whether the app wants to know when keys are let go.
+    pub fn wants_key_releases(&self) -> bool {
+        self.term.mode().contains(TermMode::REPORT_EVENT_TYPES)
+    }
+
+    /// Whether the app wants every key, also those that only type text.
+    pub fn wants_all_keys(&self) -> bool {
+        self.term.mode().contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+    }
+
+    pub fn mouse_mode(&self) -> MouseMode {
+        keys::mouse_mode(*self.term.mode())
+    }
+
+    /// The bytes that report a mouse event at a cell of the screen, or `None`
+    /// if the app doesn't want to know.
+    pub fn encode_mouse(
+        &self,
+        button: MouseButton,
+        action: MouseAction,
+        col: usize,
+        row: usize,
+        mods: Modifiers,
+    ) -> Option<Vec<u8>> {
+        keys::encode_mouse(*self.term.mode(), button, action, col, row, mods)
+    }
+
+    /// Whether the mouse wheel should press the arrow keys: a full-screen app
+    /// that doesn't handle the mouse, such as `less` or `man`.
+    pub fn wheel_sends_arrows(&self) -> bool {
+        let wanted = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        self.term.mode().contains(wanted) && self.mouse_mode() == MouseMode::Off
+    }
+
+    /// The report for an app that wants to know whether it has the focus.
+    pub fn focus_report(&self, focused: bool) -> Option<&'static [u8]> {
+        self.term
+            .mode()
+            .contains(TermMode::FOCUS_IN_OUT)
+            .then_some(if focused { b"\x1b[I" } else { b"\x1b[O" })
     }
 
     pub fn word_at(&self, col: usize, row: usize) -> Option<(usize, usize)> {
@@ -1727,32 +2273,93 @@ impl TerminalSession {
     }
 }
 
-fn csi_cursor_key(final_byte: u8, mod_param: u8, app_cursor: bool) -> Vec<u8> {
-    if mod_param == 1 {
-        if app_cursor {
-            vec![0x1B, b'O', final_byte]
-        } else {
-            vec![0x1B, b'[', final_byte]
+fn color_scheme_report(dark: bool) -> String {
+    format!("\x1b[?997;{}n", if dark { 1 } else { 2 })
+}
+
+/// The background around the edge of a full-screen app, if nearly all of the edge
+/// has the same. The margin of the pane then takes it too.
+fn common_edge_bg(cells: &[CellSnapshot], cols: usize, rows: usize) -> Option<[u8; 3]> {
+    if cols < 2 || rows < 2 || cells.len() != cols * rows {
+        return None;
+    }
+    let row = |r: usize| cells[r * cols..(r + 1) * cols].iter();
+    let sides = (1..rows - 1).flat_map(|r| [&cells[r * cols], &cells[(r + 1) * cols - 1]]);
+    let bg = cells[(rows / 2) * cols].bg;
+    let (mut same, mut all) = (0, 0);
+    for cell in row(0).chain(row(rows - 1)).chain(sides) {
+        all += 1;
+        same += usize::from(cell.bg == bg);
+    }
+    (same * 10 >= all * 9).then_some(bg)
+}
+
+/// Letters and signs, as opposed to shapes that apps draw in colours close to
+/// their background on purpose.
+fn is_text(c: char) -> bool {
+    !matches!(c as u32, 0x2500..=0x259F | 0x2800..=0x28FF | 0xE000..=0xF8FF | 0x1FB00..=0x1FBFF)
+}
+
+/// Keeps text readable. The palette's colours are made for its own background;
+/// two of them together, as in white on blue, can be nearly the same shade.
+struct ContrastFixer {
+    /// What the user asked for, in all cells.
+    minimum: f32,
+    always: bool,
+    last: Option<(([u8; 3], [u8; 3], bool), [u8; 3])>,
+}
+
+impl ContrastFixer {
+    const FOR_PALETTE: f32 = 3.0;
+
+    fn new(minimum: f32) -> Self {
+        Self { minimum, always: minimum > 1.0, last: None }
+    }
+
+    #[inline]
+    fn fix(&mut self, fg: [u8; 3], bg: [u8; 3], from_palette: bool) -> [u8; 3] {
+        let asked = (fg, bg, from_palette);
+        match self.last {
+            Some((last, fixed)) if last == asked => fixed,
+            _ => {
+                let minimum = if from_palette { self.minimum.max(Self::FOR_PALETTE) } else { self.minimum };
+                let fixed = with_contrast(fg, bg, minimum);
+                self.last = Some((asked, fixed));
+                fixed
+            }
         }
-    } else {
-        format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
     }
 }
 
-fn csi_ss3_or_mod(final_byte: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param == 1 {
-        vec![0x1B, b'O', final_byte]
-    } else {
-        format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
-    }
+fn luminance(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb.map(|v| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-fn csi_tilde_key(code: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param == 1 {
-        format!("\x1b[{code}~").into_bytes()
-    } else {
-        format!("\x1b[{code};{mod_param}~").into_bytes()
+fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
+/// `fg`, moved towards white or black no further than needed.
+fn with_contrast(fg: [u8; 3], bg: [u8; 3], minimum: f32) -> [u8; 3] {
+    // Text in exactly the colour behind it is hidden on purpose.
+    if fg == bg || contrast_ratio(fg, bg) >= minimum {
+        return fg;
     }
+    let (white, black) = ([255; 3], [0; 3]);
+    let towards = if contrast_ratio(white, bg) >= contrast_ratio(black, bg) { white } else { black };
+    let mixed = |t: f32| {
+        let mut out = fg;
+        for (o, to) in out.iter_mut().zip(towards) {
+            *o = (f32::from(*o) + (f32::from(to) - f32::from(*o)) * t).round() as u8;
+        }
+        out
+    };
+    (1..=8).map(|i| mixed(i as f32 / 8.0)).find(|&c| contrast_ratio(c, bg) >= minimum).unwrap_or(towards)
 }
 
 fn resolve_cell_colors(
@@ -1899,7 +2506,7 @@ fn is_url_char(c: char) -> bool {
 }
 
 #[inline]
-fn is_spacer(cell: &Cell) -> bool {
+pub(crate) fn is_spacer(cell: &Cell) -> bool {
     cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
 }
 
@@ -2033,4 +2640,19 @@ impl VteTracker {
     }
 }
 
-
+/// One line of a paste as the confirmation shows it: of limited length, with control characters
+/// made visible.
+fn preview_line(line: &str) -> String {
+    const LONGEST: usize = 160;
+    let visible = |c: char| match c {
+        '\t' => ' ',
+        '\0'..='\x1f' => char::from_u32(0x2400 + c as u32).unwrap_or(' '),
+        '\x7f' => '\u{2421}',
+        c => c,
+    };
+    let mut out: String = line.chars().take(LONGEST).map(visible).collect();
+    if line.chars().nth(LONGEST).is_some() {
+        out.push('\u{2026}');
+    }
+    out
+}

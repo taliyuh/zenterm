@@ -11,7 +11,7 @@ use std::ffi::{c_void, CString};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use zenterm_config::{
-    AppearanceConfig, CursorStyleConfig, FontConfig, PasteConfig, SecurityConfig, ThemePalette,
+    AppearanceConfig, FontConfig, PasteConfig, SecurityConfig, ThemePalette,
 };
 use zenterm_render::{FontEngine, PaneRenderState, TerminalRenderer};
 use zenterm_vt::{RenderSnapshot, SearchQuery, TerminalSession};
@@ -129,7 +129,6 @@ fn render_state<'a>() -> PaneRenderState<'a> {
         is_focused: true,
         window_focused: true,
         cursor_blink_visible: true,
-        cursor_style_override: CursorStyleConfig::default(),
         inactive_dim: 0.0,
         padding_x: 8,
         padding_y: 8,

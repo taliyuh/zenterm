@@ -2110,6 +2110,8 @@ dependencies = [
  "rustix",
  "tempfile",
  "tracing",
+ "zenterm-config",
+ "zenterm-vt",
 ]
 
 [[package]]

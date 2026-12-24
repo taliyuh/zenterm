@@ -1,10 +1,25 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// What a shell draws again when the terminal's width changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptRedraw {
+    /// The prompt and all that is typed.
+    #[default]
+    All,
+    /// Only the last line of the prompt and what is typed after it, as bash does.
+    LastLine,
+    Nothing,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMark {
-    PromptStart,
+    PromptStart(PromptRedraw),
     CommandInputStart,
+    /// A continuation prompt (`PS2`) is about to be printed.
+    ContinuationStart,
+    /// The continuation prompt ended: what follows is typed text again.
+    ContinuationEnd,
     CommandExecuted,
     CommandFinished { exit_code: Option<i32> },
 }
@@ -16,6 +31,29 @@ pub enum ProgressState {
     Error(u8),
     Indeterminate,
     Paused(u8),
+}
+
+/// Requests that zenterm answers itself because the terminal library doesn't.
+/// They never leave the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermControl {
+    /// The app starts drawing a frame: show nothing of it until `SyncEnd`.
+    SyncBegin,
+    SyncEnd,
+    AltScreenEnter,
+    AltScreenLeave,
+    /// The app wants to hear when the theme changes between light and dark.
+    ColorSchemeUpdates(bool),
+    QueryColorScheme,
+    QueryVersion,
+    ModifyOtherKeys(u8),
+    QueryModifyOtherKeys,
+    QueryMode(u16),
+    /// Size of one cell in pixels.
+    QueryCellSize,
+    /// The shell itself moves between lines on Ctrl+Up / Ctrl+Down.
+    ShellMovesLines(bool),
+    FullReset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +74,11 @@ pub enum VtEvent {
     Wakeup,
     KittyGraphicsChunk(Vec<u8>),
     SixelPayload(Vec<u8>),
+    /// The exact command the shell is about to run.
+    CommandLine(String),
+    /// A desktop notification (OSC 9, OSC 777, OSC 99).
+    Notification { title: Option<String>, body: String },
+    Control(TermControl),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +159,40 @@ impl CellSnapshot {
     #[inline] pub fn has_hyperlink(&self) -> bool { self.meta & CELL_META_HAS_HYPERLINK != 0 }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnderlineStyle {
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl CellFlags {
+    #[inline]
+    pub fn underline_style(self) -> Option<UnderlineStyle> {
+        if !self.any_underline() {
+            None
+        } else if self.undercurl() {
+            Some(UnderlineStyle::Curly)
+        } else if self.double_underline() {
+            Some(UnderlineStyle::Double)
+        } else if self.dotted_underline() {
+            Some(UnderlineStyle::Dotted)
+        } else if self.dashed_underline() {
+            Some(UnderlineStyle::Dashed)
+        } else {
+            Some(UnderlineStyle::Single)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorSnapshot {
     pub col: usize,
     pub row: usize,
+    /// Set when an app picked its own cursor colour.
+    pub color: Option<[u8; 3]>,
     pub shape: CursorShape,
     pub visible: bool,
 }
@@ -129,6 +202,7 @@ impl Default for CursorSnapshot {
         Self {
             col: 0,
             row: 0,
+            color: None,
             shape: CursorShape::Block,
             visible: false,
         }
@@ -154,6 +228,8 @@ pub struct RenderSnapshot {
     pub hyperlinks: Vec<String>,
     /// Sorted by `cell_idx`: `(cell_idx, hyperlink_idx)`.
     pub hyperlink_cells: Vec<(u32, u16)>,
+    /// Sorted by `cell_idx`: underlines with a colour of their own.
+    pub underline_colors: Vec<(u32, [u8; 3])>,
     pub cursor: CursorSnapshot,
     pub display_offset: usize,
     pub history_size: usize,
@@ -164,6 +240,12 @@ pub struct RenderSnapshot {
 }
 
 impl RenderSnapshot {
+    #[inline]
+    pub fn underline_color(&self, cell_idx: usize) -> Option<[u8; 3]> {
+        let at = self.underline_colors.binary_search_by_key(&(cell_idx as u32), |&(idx, _)| idx);
+        at.ok().map(|at| self.underline_colors[at].1)
+    }
+
     #[inline]
     pub fn zerowidth_for(&self, cell_idx: usize) -> &[char] {
         let key = cell_idx as u32;
@@ -255,6 +337,9 @@ pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    pub logo: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +361,69 @@ pub enum TermKey {
     Insert,
     Delete,
     F(u8),
+    /// A key on the numeric keypad that types this character.
+    Keypad(char),
+    KeypadEnter,
+    /// A key with no classic encoding (modifiers, media keys, Menu, ...), by its
+    /// code in the kitty keyboard protocol. Sent only to apps that ask for all keys.
+    Special(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+/// A key press as the keyboard reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInput {
+    pub key: TermKey,
+    pub mods: Modifiers,
+    pub action: KeyAction,
+    /// What the same key types without Shift.
+    pub unshifted: Option<char>,
+    /// What the same key types in the first (usually Latin) keyboard layout,
+    /// so shortcuts work in any layout.
+    pub base_layout: Option<char>,
+}
+
+impl KeyInput {
+    pub fn new(key: TermKey, mods: Modifiers) -> Self {
+        Self { key, mods, action: KeyAction::Press, unshifted: None, base_layout: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+    Back,
+    Forward,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+/// Which mouse events the running app asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MouseMode {
+    Off,
+    Clicks,
+    Drags,
+    Motion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,10 +484,7 @@ pub struct SemanticZoneTracker {
 
 impl SemanticZoneTracker {
     pub fn shift_lines(&mut self, delta: i32, min_line: i32) {
-        if delta == 0 {
-            return;
-        }
-        for z in &mut self.zones {
+        for z in self.zones.iter_mut().filter(|_| delta != 0) {
             z.prompt_line -= delta;
             if let Some(l) = &mut z.command_line {
                 *l -= delta;
@@ -359,7 +504,11 @@ impl SemanticZoneTracker {
 
     pub fn on_mark(&mut self, abs_line: i32, mark: PromptMark) {
         match mark {
-            PromptMark::PromptStart => {
+            PromptMark::PromptStart(_) => {
+                // Blocks at or below a new prompt are gone: the screen was
+                // cleared, or the shell is drawing the same prompt again.
+                let kept = self.zones.partition_point(|z| z.prompt_line < abs_line);
+                self.zones.truncate(kept);
                 self.zones.push(SemanticZone {
                     prompt_line: abs_line,
                     command_line: None,
@@ -378,6 +527,7 @@ impl SemanticZoneTracker {
                     last.command_line = Some(abs_line);
                 }
             }
+            PromptMark::ContinuationStart | PromptMark::ContinuationEnd => {}
             PromptMark::CommandExecuted => {
                 if let Some(last) = self.zones.last_mut() {
                     last.output_start_line = Some(abs_line);

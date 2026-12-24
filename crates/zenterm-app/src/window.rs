@@ -47,6 +47,9 @@ pub struct ZenWindow {
     history_overlay: Rc<HistoryOverlay>,
     search_pill: Rc<SearchPill>,
     paste_guard: Rc<PasteGuardSheet>,
+    asking_to_close: std::cell::Cell<bool>,
+    /// The user has agreed to stop what still runs.
+    pub close_confirmed: std::cell::Cell<bool>,
     url_pill: UrlHoverPill,
     quick_select: Rc<RefCell<QuickSelectState>>,
     history: SharedHistory,
@@ -91,6 +94,7 @@ fn build_main_menu() -> gtk4::gio::Menu {
     menu_model.append_section(None, &s3);
     let s4 = gtk4::gio::Menu::new();
     s4.append(Some("Preferences…"), Some("win.settings"));
+    s4.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     menu_model.append_section(None, &s4);
     menu_model
 }
@@ -214,11 +218,16 @@ impl ZenWindow {
         hud_revealer.set_transition_duration(140);
         hud_revealer.set_halign(gtk4::Align::Center);
         hud_revealer.set_valign(gtk4::Align::End);
-        hud_revealer.set_margin_bottom(24);
+        hud_revealer.set_margin_bottom(4);
         hud_revealer.set_can_target(false);
 
         let hud_label = gtk4::Label::new(None);
         hud_label.add_css_class("zen-hud-pill");
+        // Room for the shadow, which the revealer would cut off.
+        hud_label.set_margin_top(12);
+        hud_label.set_margin_bottom(20);
+        hud_label.set_margin_start(18);
+        hud_label.set_margin_end(18);
         hud_revealer.set_child(Some(&hud_label));
         overlay.add_overlay(&hud_revealer);
 
@@ -237,6 +246,8 @@ impl ZenWindow {
             history_overlay,
             search_pill,
             paste_guard,
+            asking_to_close: Default::default(),
+            close_confirmed: Default::default(),
             url_pill,
             quick_select: Rc::new(RefCell::new(QuickSelectState::default())),
             history,
@@ -285,12 +296,44 @@ impl ZenWindow {
             return;
         };
 
+        let shown = self.tab_view.selected_page().and_then(|p| self.tree_for_page(&p));
+        if let Some([only]) = shown.map(|t| t.all_panes()).as_deref() {
+            pane.start_sized_like(only);
+        }
+
         let tree = ZenSplitTree::new(pane.clone());
         let page = self.tab_view.append(&tree.root);
         self.register_tree_page(&page, tree.clone());
         self.wire_pane_callbacks(&page, &tree, &pane);
         self.tab_view.set_selected_page(&page);
         pane.grab_terminal_focus();
+    }
+
+    /// Shows a new window. It is laid out first, so that the shell learns its
+    /// size and starts while the graphics are still being set up.
+    pub fn present_new(&self) {
+        thread_local! {
+            /// Cleared where the desktop gives windows a size of its own.
+            static SIZE_IS_OURS: Cell<bool> = const { Cell::new(true) };
+        }
+        let window = &self.window;
+        let (w, h) = window.default_size();
+        let ours = SIZE_IS_OURS.get() && w > 0 && h > 0 && !window.is_maximized() && !window.is_fullscreen();
+        if ours {
+            // GTK wants to be asked for the size it needs before it is given one.
+            window.measure(gtk4::Orientation::Horizontal, -1);
+            window.measure(gtk4::Orientation::Vertical, w);
+            window.allocate(w, h, -1, None);
+        }
+        window.present();
+        if ours {
+            let window = window.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                if let Some(window) = window.upgrade().filter(|win| win.is_mapped()) {
+                    SIZE_IS_OURS.set((window.width(), window.height()) == (w, h));
+                }
+            });
+        }
     }
 
     pub fn snapshot_window(&self) -> SavedWindow {
@@ -610,6 +653,19 @@ impl ZenWindow {
             zw.open_history_overlay();
         }));
 
+        let page_weak_n = page.downgrade();
+        let key = pane.key();
+        pane.set_on_notification(glib::clone!(#[weak(rename_to = zw)] self, move |title, body| {
+            let (Some(app), Some(page)) = (zw.window.application(), page_weak_n.upgrade()) else {
+                return;
+            };
+            let heading = title.unwrap_or_else(|| page.title().to_string());
+            let note = gtk4::gio::Notification::new(&heading);
+            note.set_body(Some(&body));
+            note.set_default_action_and_target_value("app.show-pane", Some(&key.to_variant()));
+            app.send_notification(Some(&format!("pane-{key}")), &note);
+        }));
+
         let page_weak_d = page.downgrade();
         let tree_d = tree.clone();
         let pane_d = pane.clone();
@@ -688,11 +744,14 @@ impl ZenWindow {
                 zw.show_hud(msg);
             }),
             glib::clone!(#[weak(rename_to = zw)] self, move || {
-                if tree_c2.close_pane(&pane_c2) {
-                    if let Some(p) = page_weak2.upgrade() {
-                        zw.tab_view.close_page(&p);
+                let (tree, pane, page) = (tree_c2.clone(), pane_c2.clone(), page_weak2.clone());
+                zw.close_pane_of(&tree_c2, &pane_c2, move |zw| {
+                    if tree.close_pane(&pane) {
+                        if let Some(p) = page.upgrade() {
+                            zw.tab_view.close_page(&p);
+                        }
                     }
-                }
+                });
             }),
             move || {
                 tree_c3.focus_pane(&pane_c3);
@@ -745,8 +804,48 @@ impl ZenWindow {
         };
         self.tab_strip.update_page_visual(page, vis);
         if self.tab_view.selected_page().as_ref() == Some(page) {
+            self.update_available_actions(pane_count);
             self.update_window_context_tint(&meta);
         }
+    }
+
+    /// Switches off what has nothing to act on, so that its keys reach the app
+    /// in the terminal instead of doing nothing.
+    fn update_available_actions(&self, pane_count: usize) {
+        let set = |name: &str, on: bool| {
+            let action = self.window.lookup_action(name).and_downcast::<gtk4::gio::SimpleAction>();
+            if let Some(action) = action.filter(|a| a.is_enabled() != on) {
+                action.set_enabled(on);
+            }
+        };
+        for what in ["focus", "resize", "swap"] {
+            for side in ["left", "right", "up", "down"] {
+                set(&format!("{what}-{side}"), pane_count > 1);
+            }
+        }
+        let tabs = self.tab_view.n_pages() > 1;
+        set("prev-tab", tabs);
+        set("next-tab", tabs);
+        for i in 1..=9 {
+            set(&format!("tab-{i}"), tabs);
+        }
+    }
+
+    /// Brings the pane with this id to the front. Returns whether it is here.
+    pub fn show_pane(&self, id: u64) -> bool {
+        for page in (0..self.tab_view.n_pages()).map(|i| self.tab_view.nth_page(i)) {
+            let Some(tree) = self.tree_for_page(&page) else {
+                continue;
+            };
+            if let Some(pane) = tree.all_panes().into_iter().find(|p| p.key() == id) {
+                self.tab_view.set_selected_page(&page);
+                tree.focus_pane(&pane);
+                self.window.present();
+                pane.grab_terminal_focus();
+                return true;
+            }
+        }
+        false
     }
 
     fn tree_for_page(&self, page: &adw::TabPage) -> Option<ZenSplitTree> {
@@ -972,46 +1071,59 @@ impl ZenWindow {
             return;
         }
         let mut items = Vec::new();
-        let actions: [(&str, &str, &str); 28] = [
-            ("New Tab", "win.new-tab", "Ctrl+Shift+T"),
-            ("New Window", "win.new-window", "Ctrl+Shift+N"),
-            ("Move Tab to New Window", "win.move-tab-to-new-window", ""),
-            ("Duplicate Tab", "win.duplicate-tab", ""),
-            ("Close Pane / Tab", "win.close-tab", "Ctrl+Shift+W"),
-            ("Split Right", "win.split-horizontal", "Ctrl+Shift+E"),
-            ("Split Down", "win.split-vertical", "Ctrl+Shift+O"),
-            ("Tile Selected / Adjacent Tabs", "win.tile-selected-tabs", "Ctrl+Shift+G"),
-            ("Join Tab into Split…", "win.join-tab-picker", "Ctrl+Shift+J"),
-            ("Pop Pane Out to New Tab", "win.break-pane-to-tab", "Ctrl+Shift+B"),
-            ("Pop Pane Out to New Window", "win.break-pane-to-window", ""),
-            ("Unsplit Tab into Separate Tabs", "win.unsplit-tab", ""),
-            ("Cycle Split Layout", "win.cycle-layout", "Ctrl+Shift+L"),
-            ("Rotate Active Split", "win.rotate-split", "Ctrl+Shift+K"),
-            ("Equalize Split Ratios", "win.equalize-splits", "Ctrl+Shift+="),
-            ("Toggle Broadcast Input to Tab", "win.toggle-broadcast", "Ctrl+Shift+I"),
-            ("Toggle Pane Zoom", "win.toggle-zoom", "Ctrl+Shift+Z"),
-            ("Search Command History", "win.history-search", "Ctrl+R"),
-            ("Attach to Docker / Podman Container", "win.docker-picker", "Ctrl+Shift+D"),
-            ("Find in Terminal", "win.find", "Ctrl+Shift+F"),
-            ("QuickSelect Hints", "win.quick-select", "Ctrl+Shift+Space"),
-            ("Copy Selection", "win.copy", "Ctrl+Shift+C"),
-            ("Paste Clipboard", "win.paste", "Ctrl+Shift+V"),
-            ("Copy All Scrollback", "win.copy-all", "Ctrl+Shift+A"),
-            ("Copy Last Command and Output", "win.copy-last-output", "Ctrl+Shift+Y"),
-            ("Select Last Command and Output", "win.select-last-output", ""),
-            ("Clear Scrollback", "win.clear-scrollback", ""),
-            ("Open Settings", "win.settings", "Ctrl+,"),
+        let actions: [(&str, &str); 35] = [
+            ("New Tab", "new-tab"),
+            ("New Window", "new-window"),
+            ("Move Tab to New Window", "move-tab-to-new-window"),
+            ("Duplicate Tab", "duplicate-tab"),
+            ("Close Pane / Tab", "close-tab"),
+            ("Split Right", "split-horizontal"),
+            ("Split Down", "split-vertical"),
+            ("Tile Selected / Adjacent Tabs", "tile-selected-tabs"),
+            ("Join Tab into Split…", "join-tab-picker"),
+            ("Pop Pane Out to New Tab", "break-pane-to-tab"),
+            ("Pop Pane Out to New Window", "break-pane-to-window"),
+            ("Unsplit Tab into Separate Tabs", "unsplit-tab"),
+            ("Cycle Split Layout", "cycle-layout"),
+            ("Rotate Active Split", "rotate-split"),
+            ("Equalize Split Ratios", "equalize-splits"),
+            ("Toggle Broadcast Input to Tab", "toggle-broadcast"),
+            ("Toggle Pane Zoom", "toggle-zoom"),
+            ("Search Command History", "history-search"),
+            ("Attach to Docker / Podman Container", "docker-picker"),
+            ("Find in Terminal", "find"),
+            ("QuickSelect Hints", "quick-select"),
+            ("Copy Selection", "copy"),
+            ("Paste Clipboard", "paste"),
+            ("Copy All Scrollback", "copy-all"),
+            ("Copy Last Command and Output", "copy-last-output"),
+            ("Select Last Command and Output", "select-last-output"),
+            ("Clear Scrollback", "clear-scrollback"),
+            ("Paste Selection", "paste-selection"),
+            ("Previous Prompt", "prev-prompt"),
+            ("Next Prompt", "next-prompt"),
+            ("Larger Text", "font-inc"),
+            ("Smaller Text", "font-dec"),
+            ("Normal Text Size", "font-reset"),
+            ("Open Settings", "settings"),
+            ("Keyboard Shortcuts", "shortcuts"),
         ];
-        for (label, act, shortcut) in actions {
+        let app = self.window.application();
+        for (label, act_name) in actions {
             let win = self.window.clone();
-            let act_name = act.strip_prefix("win.").unwrap_or(act).to_string();
+            let shortcut = match act_name {
+                // Both work only in the terminal itself.
+                "history-search" => "Ctrl+R".to_string(),
+                "paste-selection" => "Shift+Insert".to_string(),
+                _ => app.as_ref().map_or(String::new(), |app| crate::shortcuts::label(app, act_name)),
+            };
             items.push(PaletteItem {
                 prefix: '>',
                 label: label.to_string(),
                 secondary: String::new(),
                 shortcut,
                 action: Rc::new(move || {
-                    gtk4::prelude::ActionGroupExt::activate_action(&win, &act_name, None);
+                    gtk4::prelude::ActionGroupExt::activate_action(&win, act_name, None);
                 }),
             });
         }
@@ -1030,7 +1142,7 @@ impl ZenWindow {
                 prefix: '@',
                 label: format!("{} · Tab {}", page.title(), i + 1),
                 secondary,
-                shortcut: "",
+                shortcut: String::new(),
                 action: Rc::new(move || {
                     tv.set_selected_page(&page_c);
                 }),
@@ -1067,7 +1179,7 @@ impl ZenWindow {
                 prefix: '+',
                 label: format!("Join {} · Tab {}", p.title(), i + 1),
                 secondary,
-                shortcut: "",
+                shortcut: String::new(),
                 action: Rc::new(glib::clone!(#[weak(rename_to = zw)] self, move || {
                     zw.merge_tab_into_page(&tp, &zw.tab_view, &p, &src_tree, None, DropZone::Right);
                 })),
@@ -1158,7 +1270,82 @@ impl ZenWindow {
         self.spawn_tab(cwd, prog);
     }
 
-    pub fn close_other_tabs(&self) {
+    /// Closes one pane of `tree` with `close`, which asks first if a program runs in it.
+    /// The last pane goes with its tab, and closing that asks by itself.
+    fn close_pane_of(self: &Rc<Self>, tree: &ZenSplitTree, pane: &ZenPane, close: impl FnOnce(&Rc<Self>) + 'static) {
+        if tree.pane_count() <= 1 {
+            close(self);
+            return;
+        }
+        self.ask_to_close("Close Pane?", std::slice::from_ref(pane), move |zw, yes| {
+            if yes {
+                close(zw);
+            }
+        });
+    }
+
+    fn finish_closing_page(&self, page: &adw::TabPage) {
+        let key = page.child().as_ptr() as usize;
+        let tree = self.trees.borrow_mut().remove(&key);
+        self.tab_view.close_page_finish(page, true);
+        if let Some(tree) = tree {
+            tree.shutdown();
+        }
+        if self.tab_view.n_pages() == 0 {
+            self.window.close();
+        }
+    }
+
+    /// Every pane in this window.
+    pub fn all_panes(&self) -> Vec<ZenPane> {
+        self.trees.borrow().values().flat_map(|t| t.all_panes()).collect()
+    }
+
+    /// The programs running in `panes`, if they are a reason to ask before closing.
+    pub fn programs_to_ask_about(&self, panes: &[ZenPane]) -> Vec<String> {
+        let mut running: Vec<String> = Vec::new();
+        if self.config.borrow().tabs.confirm_close && !self.close_confirmed.get() {
+            for name in panes.iter().filter_map(ZenPane::running_program) {
+                if !running.contains(&name) {
+                    running.push(name);
+                }
+            }
+        }
+        running
+    }
+
+    /// Calls `then` with whether to close: at once if nothing runs in `panes`, or after asking.
+    pub fn ask_to_close(self: &Rc<Self>, heading: &str, panes: &[ZenPane], then: impl FnOnce(&Rc<Self>, bool) + 'static) {
+        let mut running = self.programs_to_ask_about(panes);
+        if running.is_empty() {
+            then(self, true);
+            return;
+        }
+        if self.asking_to_close.replace(true) {
+            then(self, false);
+            return;
+        }
+        let more = running.len().saturating_sub(3);
+        running.truncate(3);
+        let names = running.join(", ") + &(if more > 0 { format!(" and {more} more") } else { String::new() });
+        let (verb, them) = if running.len() == 1 { ("is", "it") } else { ("are", "them") };
+        let dialog = adw::AlertDialog::new(Some(heading), Some(&format!("{names} {verb} still running. Closing stops {them}.")));
+        dialog.add_responses(&[("cancel", "Cancel"), ("close", "Close")]);
+        dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("close"));
+        dialog.set_close_response("cancel");
+        let zw = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gtk4::gio::Cancellable::NONE, move |answer| {
+            let Some(zw) = zw.upgrade() else { return };
+            zw.asking_to_close.set(false);
+            then(&zw, answer == "close");
+            if let Some(pane) = zw.active_pane() {
+                pane.grab_terminal_focus();
+            }
+        });
+    }
+
+    pub fn close_other_tabs(self: &Rc<Self>) {
         let Some(selected) = self.tab_view.selected_page() else {
             return;
         };
@@ -1169,9 +1356,17 @@ impl ZenWindow {
                 others.push(p);
             }
         }
-        for p in others {
-            self.tab_view.close_page(&p);
-        }
+        let panes: Vec<ZenPane> =
+            others.iter().filter_map(|p| self.tree_for_page(p)).flat_map(|t| t.all_panes()).collect();
+        self.ask_to_close("Close Other Tabs?", &panes, move |zw, yes| {
+            if yes {
+                zw.close_confirmed.set(true);
+                for p in others {
+                    zw.tab_view.close_page(&p);
+                }
+                zw.close_confirmed.set(false);
+            }
+        });
     }
 
     pub fn move_active_tab_to_new_window(&self) {
@@ -1332,9 +1527,13 @@ impl ZenWindow {
                 #[weak(rename_to = zw)] self,
                 move |page, leaf_id| {
                     if let Some(tree) = zw.tree_for_page(page) {
-                        if tree.close_leaf_id(leaf_id) {
-                            zw.tab_view.close_page(page);
-                        }
+                        let Some(pane) = tree.find_pane(leaf_id) else { return };
+                        let (page, closing) = (page.clone(), tree.clone());
+                        zw.close_pane_of(&tree, &pane, move |zw| {
+                            if closing.close_leaf_id(leaf_id) {
+                                zw.tab_view.close_page(&page);
+                            }
+                        });
                     }
                 }
             )),
@@ -1366,16 +1565,18 @@ impl ZenWindow {
         self.tab_view.connect_close_page(glib::clone!(
             #[weak(rename_to = zw)] self,
             #[upgrade_or] glib::Propagation::Proceed,
-            move |tv, page| {
-                let key = page.child().as_ptr() as usize;
-                let tree = zw.trees.borrow_mut().remove(&key);
-                tv.close_page_finish(page, true);
-                if let Some(tree) = tree {
-                    tree.shutdown();
-                }
-                if tv.n_pages() == 0 {
-                    zw.window.close();
-                }
+            move |_, page| {
+                let panes = zw.tree_for_page(page).map_or(Vec::new(), |t| t.all_panes());
+                let closing = page.clone();
+                let still = panes.clone();
+                zw.ask_to_close("Close Tab?", &panes, move |zw, close| {
+                    // The program may have ended, and its shell too, while the question was open.
+                    if close || still.iter().all(|p| !p.is_alive()) {
+                        zw.finish_closing_page(&closing);
+                    } else {
+                        zw.tab_view.close_page_finish(&closing, false);
+                    }
+                });
                 glib::Propagation::Stop
             }
         ));
@@ -1788,10 +1989,14 @@ impl ZenWindow {
             "close-tab",
             Box::new(|zw| {
                 if let Some(p) = zw.tab_view.selected_page() {
-                    if let Some(tree) = zw.tree_for_page(&p) {
-                        if tree.close_active() {
-                            zw.tab_view.close_page(&p);
-                        }
+                    if let Some((tree, pane)) = zw.tree_for_page(&p).and_then(|t| Some((t.clone(), t.active_pane()?))) {
+                        let closing = tree.clone();
+                        let closing_pane = pane.clone();
+                        zw.close_pane_of(&tree, &pane, move |zw| {
+                            if closing.close_pane(&closing_pane) {
+                                zw.tab_view.close_page(&p);
+                            }
+                        });
                     } else {
                         zw.tab_view.close_page(&p);
                     }
@@ -2030,6 +2235,15 @@ impl ZenWindow {
         );
 
         add_action(
+            "paste-selection",
+            Box::new(|zw| {
+                if let Some(p) = zw.active_pane() {
+                    p.paste_primary();
+                }
+            }),
+        );
+
+        add_action(
             "copy-all",
             Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
@@ -2140,7 +2354,16 @@ impl ZenWindow {
             "font-reset",
             Box::new(|zw| {
                 if let Some(p) = zw.active_pane() {
-                    p.reset_font_size();
+                    p.reset_font_size(zw.config.borrow().font.size);
+                }
+            }),
+        );
+
+        add_action(
+            "shortcuts",
+            Box::new(|zw| {
+                if let Some(app) = zw.window.application() {
+                    crate::shortcuts::show_dialog(&app, &zw.window);
                 }
             }),
         );

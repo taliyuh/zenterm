@@ -191,7 +191,7 @@ fn preview_markup(theme: &ThemePalette) -> String {
          <span background='{selection}'>selection</span>\n\
          <span foreground='{yellow}'>warning:</span> none  ·  \
          <span background='{hit_bg}' foreground='{hit_fg}'>search hit</span>  ·  \
-         <span foreground='{container}'>󰡨 ros-humble</span></span>",
+         <span foreground='{container}'>ros-humble</span></span>",
         fg = theme.fg.to_hex(),
         blue = ansi(4),
         grey = ansi(8),
@@ -434,6 +434,16 @@ where
         {
             let ae = apply_edit.clone();
             move |on| ae(&["tabs", "restore_session"], toml_edit::value(on))
+        },
+    ));
+
+    grp.add(&make_switch(
+        "Ask Before Closing Running Programs",
+        "When you close a pane, tab, or window in which something still runs",
+        cfg.tabs.confirm_close,
+        {
+            let ae = apply_edit.clone();
+            move |on| ae(&["tabs", "confirm_close"], toml_edit::value(on))
         },
     ));
 
@@ -698,8 +708,8 @@ where
     ));
 
     grp.add(&make_switch(
-        "Block Window Title/Size Queries",
-        "Drops XTWINOPS CSI 14/18/19/20/21t echoes",
+        "Block Window Title Queries",
+        "Programs can't read the title back, which could type text into the shell",
         cfg.security.block_window_queries,
         {
             let ae = apply_edit.clone();

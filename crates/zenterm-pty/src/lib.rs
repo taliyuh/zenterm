@@ -88,9 +88,83 @@ mod tests {
         // A closed handle is inert.
         pty.close();
         assert!(pty.write_all(b"x").is_ok());
-        assert!(pty.resize(100, 30).is_ok());
+        assert!(pty.resize(100, 30, 0, 0).is_ok());
         assert_eq!(pty.foreground_pid(), None);
         assert!(!pty.is_password_prompt());
+    }
+
+    #[test]
+    fn a_program_starts_with_the_size_set_before_it() {
+        let cfg = |program: &str| PtySpawnConfig {
+            program: PathBuf::from(program),
+            args: vec!["-c".into(), "stty size".into()],
+            cwd: None,
+            cols: 120,
+            rows: 32,
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pty = PtyHandle::open(cfg("sh"), move |ev| {
+            let _ = tx.send(match ev {
+                PtyReadEvent::Data(d) => Some(d.to_vec()),
+                PtyReadEvent::Closed => None,
+            });
+        })
+        .expect("open pty");
+        assert!(!pty.is_started());
+        assert_eq!((pty.child_pid(), pty.foreground_pid()), (0, None));
+        pty.resize(95, 23, 950, 460).unwrap();
+        pty.start().unwrap();
+        assert!(pty.is_started());
+        let mut text = Vec::new();
+        while let Some(data) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("output") {
+            text.extend(data);
+        }
+        assert_eq!(String::from_utf8_lossy(&text).trim(), "23 95");
+
+        for missing in ["/nonexistent/shell", "no-such-program-zt", "/etc/passwd"] {
+            assert!(PtyHandle::open(cfg(missing), |_| {}).is_err(), "{missing}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_never_blocks_us() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("got");
+        let cfg = PtySpawnConfig {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                format!("stty raw -echo; echo ready; sleep 0.4; head -c 3000000 | md5sum > '{}'", out.display()),
+            ],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+        let pty = PtyHandle::spawn(cfg, || {}).expect("spawn pty");
+        while !matches!(pty.try_recv(), Ok(PtyOutput::Data(d)) if d.starts_with(b"ready")) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let started = std::time::Instant::now();
+        for chunk in data.chunks(100_000) {
+            pty.write_all(chunk).unwrap();
+        }
+        assert!(started.elapsed().as_millis() < 200, "took {:?}", started.elapsed());
+        // Everything arrives, in order.
+        let deadline = started + std::time::Duration::from_secs(8);
+        let mut got = String::new();
+        while got.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            got = fs::read_to_string(&out).unwrap_or_default();
+        }
+        let want_file = dir.path().join("want");
+        fs::write(&want_file, &data).unwrap();
+        let want = std::process::Command::new("md5sum").arg(&want_file).output().unwrap().stdout;
+        assert_eq!(got.split(' ').next(), String::from_utf8_lossy(&want).split(' ').next());
     }
 
     #[test]

@@ -23,6 +23,16 @@ pub struct ImagePlacement {
     pub anchor_col: usize,
     pub cols: usize,
     pub rows: usize,
+    /// Drawn by a full-screen app, and gone when it quits.
+    pub alt_screen: bool,
+}
+
+/// What the terminal has to do after a kitty graphics command.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KittyResult {
+    pub reply: Option<String>,
+    /// Cells the cursor moves over: (columns, rows) of the new picture.
+    pub advance: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +63,7 @@ pub struct ImageStore {
     kitty_ids: HashMap<u32, u64>,
     placements: Vec<ImagePlacement>,
     pending_kitty: Option<PendingKitty>,
+    cell_px: (u16, u16),
 }
 
 impl Default for ImageStore {
@@ -72,7 +83,26 @@ impl ImageStore {
             kitty_ids: HashMap::new(),
             placements: Vec::new(),
             pending_kitty: None,
+            cell_px: (10, 20),
         }
+    }
+
+    pub fn set_cell_size(&mut self, width: u16, height: u16) {
+        if width > 0 && height > 0 {
+            self.cell_px = (width, height);
+        }
+    }
+
+    /// Calls `f` with the line each picture on the main screen starts on.
+    pub fn for_each_anchor(&mut self, mut f: impl FnMut(&mut i32)) {
+        for p in self.placements.iter_mut().filter(|p| !p.alt_screen) {
+            f(&mut p.anchor_line);
+        }
+    }
+
+    pub fn leave_alt_screen(&mut self) {
+        self.placements.retain(|p| !p.alt_screen);
+        self.gc_unreferenced();
     }
 
     pub fn clear(&mut self) {
@@ -93,21 +123,21 @@ impl ImageStore {
     }
 
     pub fn shift_lines(&mut self, delta: i32, min_line: i32) {
-        if delta == 0 {
+        if self.placements.is_empty() {
             return;
         }
         for p in &mut self.placements {
             p.anchor_line -= delta;
         }
-        self.placements.retain(|p| p.anchor_line + p.rows as i32 >= min_line);
+        self.placements.retain(|p| p.anchor_line + p.rows as i32 > min_line);
         self.gc_unreferenced();
     }
 
-    pub fn visible_images(&self, display_offset: usize, screen_rows: usize) -> Vec<VisibleImage> {
+    pub fn visible_images(&self, display_offset: usize, screen_rows: usize, alt_screen: bool) -> Vec<VisibleImage> {
         let off = display_offset as i32;
         let rows_i = screen_rows as i32;
         let mut out = Vec::new();
-        for p in &self.placements {
+        for p in self.placements.iter().filter(|p| p.alt_screen == alt_screen) {
             let vp_row = p.anchor_line + off;
             if vp_row + p.rows as i32 <= 0 || vp_row >= rows_i {
                 continue;
@@ -133,7 +163,8 @@ impl ImageStore {
         payload: &[u8],
         anchor_line: i32,
         anchor_col: usize,
-    ) {
+        alt_screen: bool,
+    ) -> KittyResult {
         let (header_bytes, data_bytes) = match payload.iter().position(|&b| b == b';') {
             Some(idx) => (&payload[..idx], &payload[idx + 1..]),
             None => (payload, &[][..]),
@@ -154,13 +185,13 @@ impl ImageStore {
                 pending.b64_buf.extend_from_slice(data_bytes);
             } else {
                 // Exceeded safe encoded limit
-                return;
+                return KittyResult::default();
             }
             if more {
                 self.pending_kitty = Some(pending);
-                return;
+                return KittyResult::default();
             }
-            self.finish_kitty(pending.params, &pending.b64_buf, anchor_line, anchor_col);
+            self.finish_kitty(pending.params, &pending.b64_buf, anchor_line, anchor_col, alt_screen)
         } else if more {
             let mut pending = PendingKitty {
                 params,
@@ -168,19 +199,52 @@ impl ImageStore {
             };
             pending.b64_buf.extend_from_slice(data_bytes);
             self.pending_kitty = Some(pending);
+            KittyResult::default()
         } else {
-            self.finish_kitty(params, data_bytes, anchor_line, anchor_col);
+            self.finish_kitty(params, data_bytes, anchor_line, anchor_col, alt_screen)
         }
     }
 
+    /// Runs a whole command and words the reply the app may be waiting for.
     fn finish_kitty(
         &mut self,
         params: HashMap<String, String>,
         b64_data: &[u8],
         anchor_line: i32,
         anchor_col: usize,
-    ) {
-        let action = params.get("a").map(String::as_str).unwrap_or("T");
+        alt_screen: bool,
+    ) -> KittyResult {
+        let param = |k: &str| params.get(k).cloned();
+        let action = param("a").unwrap_or_else(|| "t".to_string());
+        let quiet = param("q").and_then(|q| q.parse::<u8>().ok()).unwrap_or(0);
+        let id = param("i").filter(|i| i.bytes().all(|b| b.is_ascii_digit()));
+        let stays = param("C").as_deref() == Some("1");
+        let placed_before = self.placements.len();
+        let result = self.run_kitty(params, b64_data, anchor_line, anchor_col);
+        let mut advance = None;
+        if self.placements.len() > placed_before {
+            let p = self.placements.last_mut().expect("just placed");
+            p.alt_screen = alt_screen;
+            advance = (!stays).then_some((p.cols, p.rows));
+        }
+        let answers = match &result {
+            Ok(()) => quiet == 0 && action != "d",
+            Err(_) => quiet < 2,
+        };
+        let reply = id.filter(|_| answers).map(|id| {
+            format!("\x1b_Gi={id};{}\x1b\\", result.err().unwrap_or("OK"))
+        });
+        KittyResult { reply, advance }
+    }
+
+    fn run_kitty(
+        &mut self,
+        params: HashMap<String, String>,
+        b64_data: &[u8],
+        anchor_line: i32,
+        anchor_col: usize,
+    ) -> Result<(), &'static str> {
+        let action = params.get("a").map(String::as_str).unwrap_or("t");
         let kitty_id = params.get("i").and_then(|s| s.parse::<u32>().ok());
         let cols = params.get("c").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         let rows = params.get("r").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -194,26 +258,31 @@ impl ImageStore {
                 } else {
                     self.clear();
                 }
-                return;
+                return Ok(());
             }
             "p" => {
                 if let Some(kid) = kitty_id {
                     if let Some(&id) = self.kitty_ids.get(&kid) {
                         if let Some(img) = self.images.get(&id) {
-                            let (dc, dr) = default_cell_span(img.width_px, img.height_px, cols, rows);
+                            let (dc, dr) = self.cell_span(img.width_px, img.height_px, cols, rows);
                             self.placements.push(ImagePlacement {
                                 image_id: id,
                                 anchor_line,
                                 anchor_col,
                                 cols: dc,
                                 rows: dr,
+                                alt_screen: false,
                             });
+                            return Ok(());
                         }
                     }
                 }
-                return;
+                return Err("ENOENT:no such image");
             }
             _ => {}
+        }
+        if params.get("t").is_some_and(|t| t != "d") {
+            return Err("EINVAL:only direct transmission is supported");
         }
 
         let clean_b64: Vec<u8> = b64_data
@@ -222,7 +291,7 @@ impl ImageStore {
             .filter(|b| !b.is_ascii_whitespace())
             .collect();
         let Ok(mut raw) = base64::engine::general_purpose::STANDARD.decode(&clean_b64) else {
-            return;
+            return Err("EINVAL:bad base64 data");
         };
 
         if params.get("o").map(String::as_str) == Some("z") {
@@ -234,10 +303,10 @@ impl ImageStore {
                 .read_to_end(&mut decompressed)
                 .is_err()
             {
-                return;
+                return Err("EINVAL:bad compressed data");
             }
             if decompressed.len() > self.max_bytes {
-                return;
+                return Err("EFBIG:image too large");
             }
             raw = decompressed;
         }
@@ -258,38 +327,56 @@ impl ImageStore {
         };
 
         let Some((w, h, rgba)) = decoded else {
-            return;
+            return Err("EINVAL:bad image data");
         };
+        // A query only asks whether all this would work.
+        if action == "q" {
+            return Ok(());
+        }
 
         let Some(img_id) = self.insert_image(kitty_id, w, h, rgba) else {
-            return;
+            return Err("EFBIG:image too large");
         };
 
         if action != "t" {
-            let (dc, dr) = default_cell_span(w, h, cols, rows);
+            let (dc, dr) = self.cell_span(w, h, cols, rows);
             self.placements.push(ImagePlacement {
                 image_id: img_id,
                 anchor_line,
                 anchor_col,
                 cols: dc,
                 rows: dr,
+                alt_screen: false,
             });
         }
+        Ok(())
     }
 
-    pub fn handle_sixel(&mut self, payload: &[u8], anchor_line: i32, anchor_col: usize) {
-        let Some((w, h, rgba)) = decode_sixel(payload) else {
-            return;
-        };
-        if let Some(img_id) = self.insert_image(None, w, h, rgba) {
-            let (dc, dr) = default_cell_span(w, h, 0, 0);
-            self.placements.push(ImagePlacement {
-                image_id: img_id,
-                anchor_line,
-                anchor_col,
-                cols: dc,
-                rows: dr,
-            });
+    /// Places a sixel picture and returns how many rows it covers.
+    pub fn handle_sixel(
+        &mut self,
+        payload: &[u8],
+        anchor_line: i32,
+        anchor_col: usize,
+        alt_screen: bool,
+    ) -> Option<usize> {
+        let (w, h, rgba) = decode_sixel(payload)?;
+        let image_id = self.insert_image(None, w, h, rgba)?;
+        let (cols, rows) = self.cell_span(w, h, 0, 0);
+        self.placements.push(ImagePlacement { image_id, anchor_line, anchor_col, cols, rows, alt_screen });
+        Some(rows)
+    }
+
+    /// How many cells a picture covers. One dimension given keeps its proportions.
+    fn cell_span(&self, w_px: u32, h_px: u32, cols: usize, rows: usize) -> (usize, usize) {
+        let (cw, ch) = (f32::from(self.cell_px.0), f32::from(self.cell_px.1));
+        let (w, h) = (w_px as f32, h_px as f32);
+        let cells = |v: f32| (v.ceil() as usize).max(1);
+        match (cols, rows) {
+            (0, 0) => (cells(w / cw), cells(h / ch)),
+            (c, 0) => (c, cells(h * (c as f32 * cw / w) / ch)),
+            (0, r) => (cells(w * (r as f32 * ch / h) / cw), r),
+            both => both,
         }
     }
 
@@ -366,27 +453,14 @@ impl ImageStore {
             .images
             .keys()
             .copied()
-            .filter(|id| !referenced.contains(id))
+            // A picture with an id of its own may still be shown later.
+            .filter(|id| !referenced.contains(id) && self.images[id].kitty_id.is_none())
             .collect();
         for id in to_remove {
             self.remove_image(id);
         }
         self.order.retain(|id| self.images.contains_key(id));
     }
-}
-
-fn default_cell_span(w_px: u32, h_px: u32, req_cols: usize, req_rows: usize) -> (usize, usize) {
-    let cols = if req_cols > 0 {
-        req_cols
-    } else {
-        ((w_px as f32 / 10.0).ceil() as usize).max(1)
-    };
-    let rows = if req_rows > 0 {
-        req_rows
-    } else {
-        ((h_px as f32 / 20.0).ceil() as usize).max(1)
-    };
-    (cols, rows)
 }
 
 fn validate_rgba(raw: Vec<u8>, w: u32, h: u32) -> Option<(u32, u32, Vec<u8>)> {

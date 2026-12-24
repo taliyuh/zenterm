@@ -1,5 +1,5 @@
 use rustix::buffer::spare_capacity;
-use rustix::event::{epoll, eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
+use rustix::event::{epoll, eventfd, EventfdFlags};
 use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, openat, Mode, OFlags, CWD};
 use rustix::io::{read as rustix_read, write as rustix_write, Errno};
@@ -7,10 +7,11 @@ use rustix::process::{ioctl_tiocsctty, kill_process, setsid, Pid, Signal};
 use rustix::pty::{grantpt, ioctl_tiocgptpeer, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use rustix::termios::{tcgetattr, tcgetpgrp, tcsetwinsize, LocalModes, Winsize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -61,8 +62,22 @@ const EVENTFD_TOKEN: u64 = 0;
 const MAX_TURN_BYTES: usize = 256 * 1024;
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// The most input kept for a program that isn't reading any.
+const MAX_QUEUED_INPUT: usize = 64 * 1024 * 1024;
+
+/// Variables other terminals and multiplexers set for the programs in them. If
+/// zenterm was started from one, its own programs must not believe they run there.
+const FOREIGN_VARS: &[&str] = &[
+    "COLUMNS", "INSIDE_EMACS", "LINES", "STY", "TERMCAP", "TERMINAL_EMULATOR", "TERMINFO",
+    "TERM_SESSION_ID", "TMUX", "TMUX_PANE", "VTE_VERSION", "WINDOWID", "ZELLIJ", "ZELLIJ_PANE_ID",
+    "ZELLIJ_SESSION_NAME",
+];
+const FOREIGN_PREFIXES: &[&str] =
+    &["ALACRITTY_", "GHOSTTY_", "GNOME_TERMINAL_", "ITERM_", "KITTY_", "KONSOLE_", "TILIX_", "WEZTERM_"];
+
 struct PollerEntry {
     fd: Arc<OwnedFd>,
+    input: Arc<Mutex<VecDeque<u8>>>,
     handler: Box<dyn FnMut(PtyReadEvent<'_>) + Send>,
 }
 
@@ -70,8 +85,11 @@ enum PollerCmd {
     Register {
         token: u64,
         fd: Arc<OwnedFd>,
+        input: Arc<Mutex<VecDeque<u8>>>,
         handler: Box<dyn FnMut(PtyReadEvent<'_>) + Send>,
     },
+    /// There is input waiting for the program to take it.
+    Flush { token: u64 },
     Unregister {
         token: u64,
         ack: SyncSender<()>,
@@ -123,7 +141,12 @@ impl PtyPoller {
         let _ = rustix_write(self.efd.as_fd(), &val);
     }
 
-    fn register<F>(&self, fd: Arc<OwnedFd>, handler: F) -> std::io::Result<u64>
+    fn register<F>(
+        &self,
+        fd: Arc<OwnedFd>,
+        input: Arc<Mutex<VecDeque<u8>>>,
+        handler: F,
+    ) -> std::io::Result<u64>
     where
         F: FnMut(PtyReadEvent<'_>) + Send + 'static,
     {
@@ -134,11 +157,18 @@ impl PtyPoller {
             .send(PollerCmd::Register {
                 token,
                 fd,
+                input,
                 handler: Box::new(handler),
             })
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty poller stopped"))?;
         self.wake();
         Ok(token)
+    }
+
+    fn flush(&self, token: u64) {
+        if self.tx.send(PollerCmd::Flush { token }).is_ok() {
+            self.wake();
+        }
     }
 
     fn unregister(&self, token: u64) {
@@ -154,6 +184,28 @@ impl PtyPoller {
     }
 }
 
+const READABLE: epoll::EventFlags = epoll::EventFlags::IN
+    .union(epoll::EventFlags::HUP)
+    .union(epoll::EventFlags::ERR);
+
+/// Writes what the program will take without waiting. `Ok(true)` once all is written.
+fn write_queued(fd: &OwnedFd, queue: &mut VecDeque<u8>) -> rustix::io::Result<bool> {
+    while !queue.is_empty() {
+        match rustix_write(fd, queue.as_slices().0) {
+            Ok(n) => drop(queue.drain(..n)),
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => return Ok(false),
+            Err(e) => {
+                queue.clear();
+                return Err(e);
+            }
+        }
+    }
+    // A big paste shouldn't stay in memory.
+    queue.shrink_to(4096);
+    Ok(true)
+}
+
 fn drain_cmds(
     epfd: &OwnedFd,
     efd: &OwnedFd,
@@ -164,16 +216,22 @@ fn drain_cmds(
     while rustix_read(efd.as_fd(), &mut tmp).is_ok() {}
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
-            PollerCmd::Register { token, fd, handler } => {
+            PollerCmd::Register { token, fd, input, handler } => {
                 if epoll::add(
                     epfd,
                     &*fd,
                     epoll::EventData::new_u64(token),
-                    epoll::EventFlags::IN | epoll::EventFlags::HUP | epoll::EventFlags::ERR,
+                    READABLE,
                 )
                 .is_ok()
                 {
-                    entries.insert(token, PollerEntry { fd, handler });
+                    entries.insert(token, PollerEntry { fd, input, handler });
+                }
+            }
+            PollerCmd::Flush { token } => {
+                if let Some(entry) = entries.get(&token) {
+                    let data = epoll::EventData::new_u64(token);
+                    let _ = epoll::modify(epfd, &*entry.fd, data, READABLE | epoll::EventFlags::OUT);
                 }
             }
             PollerCmd::Unregister { token, ack } => {
@@ -214,6 +272,18 @@ fn poller_loop(epfd: OwnedFd, efd: Arc<OwnedFd>, rx: Receiver<PollerCmd>) {
             let Some(entry) = entries.get_mut(&token) else {
                 continue;
             };
+
+            if ev_flags.contains(epoll::EventFlags::OUT) {
+                // The lock is held until the wish to write is withdrawn, so input
+                // queued meanwhile isn't forgotten.
+                let mut queue = entry.input.lock().unwrap_or_else(|e| e.into_inner());
+                if write_queued(&entry.fd, &mut queue).unwrap_or(true) {
+                    let _ = epoll::modify(&epfd, &*entry.fd, epoll::EventData::new_u64(token), READABLE);
+                }
+                if ev_flags == epoll::EventFlags::OUT {
+                    continue;
+                }
+            }
 
             let mut closed = false;
             let mut turn_bytes = 0usize;
@@ -259,7 +329,12 @@ fn poller_loop(epfd: OwnedFd, efd: Arc<OwnedFd>, rx: Receiver<PollerCmd>) {
 pub struct PtyHandle {
     /// `None` once closed.
     controller: Option<Arc<OwnedFd>>,
-    child: Mutex<Child>,
+    /// `None` until started.
+    child: Mutex<Option<Child>>,
+    /// The program still to be started, and its end of the PTY.
+    waiting: Mutex<Option<(Command, OwnedFd)>>,
+    /// Input the program hasn't taken yet.
+    input: Arc<Mutex<VecDeque<u8>>>,
     poller_token: u64,
     rx: Option<Receiver<PtyOutput>>,
 }
@@ -269,16 +344,53 @@ impl PtyHandle {
     where
         F: FnMut(PtyReadEvent<'_>) + Send + 'static,
     {
-        let (controller, child) = spawn_pty_child(config)?;
+        let handle = Self::open(config, handler)?;
+        handle.start()?;
+        Ok(handle)
+    }
+
+    /// Opens the PTY without starting the program, so that its real size can be
+    /// set first. Fails if there is no such program.
+    pub fn open<F>(config: PtySpawnConfig, handler: F) -> std::io::Result<Self>
+    where
+        F: FnMut(PtyReadEvent<'_>) + Send + 'static,
+    {
+        if !is_runnable(&config.program) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot run {}", config.program.display()),
+            ));
+        }
+        let (controller, command, user_fd) = open_pty(config)?;
         let controller = Arc::new(controller);
         let poller = global_poller()?;
-        let poller_token = poller.register(Arc::clone(&controller), handler)?;
+        let input = Arc::new(Mutex::new(VecDeque::new()));
+        let poller_token = poller.register(Arc::clone(&controller), Arc::clone(&input), handler)?;
         Ok(Self {
             controller: Some(controller),
-            child: Mutex::new(child),
+            child: Mutex::new(None),
+            waiting: Mutex::new(Some((command, user_fd))),
+            input,
             poller_token,
             rx: None,
         })
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.waiting.lock().map_or(true, |w| w.is_none())
+    }
+
+    /// Starts the program, once; later calls do nothing. If that fails, the PTY
+    /// reports `Closed`.
+    pub fn start(&self) -> std::io::Result<()> {
+        let waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((mut command, user_fd)) = waiting else {
+            return Ok(());
+        };
+        let child = command.spawn()?;
+        drop(user_fd);
+        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+        Ok(())
     }
 
     pub fn spawn<F>(config: PtySpawnConfig, on_wakeup: F) -> std::io::Result<Self>
@@ -310,44 +422,40 @@ impl PtyHandle {
         }
     }
 
-    pub fn write_all(&self, mut data: &[u8]) -> std::io::Result<()> {
+    /// Sends input to the program. Never waits: what a busy program doesn't take
+    /// now is sent, in order, as soon as it reads again.
+    pub fn write_all(&self, data: &[u8]) -> std::io::Result<()> {
         let Some(controller) = &self.controller else {
             return Ok(());
         };
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: 50_000_000,
-        };
-        while !data.is_empty() {
-            match rustix_write(controller.as_fd(), data) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "short write to PTY",
-                    ))
-                }
-                Ok(n) => data = &data[n..],
-                Err(Errno::INTR) => continue,
-                Err(Errno::AGAIN) => {
-                    let mut pfd = [PollFd::new(controller, PollFlags::OUT)];
-                    let _ = poll(&mut pfd, Some(&timeout));
-                    continue;
-                }
-                Err(e) => return Err(io_err(e)),
-            }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut queue = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() + data.len() > MAX_QUEUED_INPUT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the program is not reading its input",
+            ));
+        }
+        let was_waiting = !queue.is_empty();
+        queue.extend(data);
+        if !was_waiting && !write_queued(controller, &mut queue).map_err(io_err)? {
+            global_poller()?.flush(self.poller_token);
         }
         Ok(())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+    /// Tells the program its new size, in cells and in pixels (0 if unknown).
+    pub fn resize(&self, cols: u16, rows: u16, width_px: u16, height_px: u16) -> std::io::Result<()> {
         let Some(controller) = &self.controller else {
             return Ok(());
         };
         let ws = Winsize {
             ws_row: rows.max(2),
             ws_col: cols.max(2),
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: width_px,
+            ws_ypixel: height_px,
         };
         tcsetwinsize(controller.as_fd(), ws).map_err(io_err)
     }
@@ -373,15 +481,16 @@ impl PtyHandle {
             .unwrap_or(false)
     }
 
+    /// 0 until the program has started.
     pub fn child_pid(&self) -> u32 {
-        self.child.lock().map(|c| c.id()).unwrap_or(0)
+        self.child.lock().ok().and_then(|c| c.as_ref().map(Child::id)).unwrap_or(0)
     }
 
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
         let mut guard = self.child.lock().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::Other, "pty child lock poisoned")
         })?;
-        guard.try_wait()
+        guard.as_mut().map_or(Ok(None), Child::try_wait)
     }
 
     pub fn send_sighup(&self) {
@@ -389,10 +498,8 @@ impl PtyHandle {
         if self.controller.is_none() {
             return;
         }
-        if let Ok(guard) = self.child.lock() {
-            if let Some(pid) = Pid::from_raw(guard.id() as i32) {
-                let _ = kill_process(pid, Signal::HUP);
-            }
+        if let Some(pid) = Pid::from_raw(self.child_pid() as i32) {
+            let _ = kill_process(pid, Signal::HUP);
         }
     }
 }
@@ -409,8 +516,9 @@ impl PtyHandle {
         }
         self.send_sighup();
         self.controller = None;
+        self.waiting.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         // Reap the child so closed panes don't leave zombie processes behind.
-        let Ok(child) = self.child.get_mut() else {
+        let Ok(Some(child)) = self.child.get_mut().map(Option::as_mut) else {
             return;
         };
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -433,7 +541,20 @@ impl Drop for PtyHandle {
     }
 }
 
-fn spawn_pty_child(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Child)> {
+/// Whether there is such a program: at this path, or by this name in `PATH`.
+fn is_runnable(program: &Path) -> bool {
+    let runnable = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.components().count() > 1 || program.is_absolute() {
+        return runnable(program);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| runnable(&dir.join(program))))
+}
+
+/// Opens a PTY and prepares the command that will run in it.
+fn open_pty(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Command, OwnedFd)> {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let controller = openpt(flags).map_err(io_err)?;
     grantpt(&controller).map_err(io_err)?;
@@ -461,6 +582,14 @@ fn spawn_pty_child(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Child)> 
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "zenterm");
     cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    for (name, _) in std::env::vars_os() {
+        let foreign = name.to_str().is_some_and(|n| {
+            FOREIGN_VARS.contains(&n) || FOREIGN_PREFIXES.iter().any(|p| n.starts_with(p))
+        });
+        if foreign {
+            cmd.env_remove(name);
+        }
+    }
     for k in &config.env_remove {
         cmd.env_remove(k);
     }
@@ -469,7 +598,7 @@ fn spawn_pty_child(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Child)> 
     }
 
     // Safety: runs in child process after fork() before execve(). Only async-signal-safe
-    // syscalls via rustix are invoked.
+    // syscalls via rustix are invoked. `user_fd` stays open until the command has run.
     unsafe {
         cmd.pre_exec(move || {
             setsid().map_err(io_err)?;
@@ -482,9 +611,7 @@ fn spawn_pty_child(config: PtySpawnConfig) -> std::io::Result<(OwnedFd, Child)> 
         });
     }
 
-    let child = cmd.spawn()?;
-    drop(user_fd);
-    Ok((controller, child))
+    Ok((controller, cmd, user_fd))
 }
 
 fn open_user_pty(controller: &OwnedFd, flags: OpenptFlags) -> rustix::io::Result<OwnedFd> {

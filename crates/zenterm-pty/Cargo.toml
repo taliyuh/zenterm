@@ -10,3 +10,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zenterm-config = { path = "../zenterm-config" }
+zenterm-vt = { path = "../zenterm-vt" }

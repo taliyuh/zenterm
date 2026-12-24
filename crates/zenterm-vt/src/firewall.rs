@@ -1,4 +1,4 @@
-use crate::types::{ProgressState, PromptMark, VtEvent};
+use crate::types::{ProgressState, PromptMark, PromptRedraw, TermControl, VtEvent};
 use base64::Engine;
 use std::path::PathBuf;
 use url::Url;
@@ -9,6 +9,9 @@ const MAX_OSC_LEN: usize = 2 * 1024 * 1024;
 const MAX_DCS_APC_LEN: usize = 16 * 1024 * 1024;
 const MAX_OSC52_DECODED_BYTES: usize = 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
+const MAX_NOTIFICATION_CHARS: usize = 512;
+/// The terminal library panics once 4096 keyboard modes are stacked.
+const MAX_KEYBOARD_MODES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
@@ -30,6 +33,7 @@ pub struct SecurityAndExtensionFilter {
     utf8_remaining: u8,
     security: SecurityConfig,
     local_hostname: String,
+    keyboard_modes: usize,
 }
 
 #[inline]
@@ -103,7 +107,13 @@ impl SecurityAndExtensionFilter {
             utf8_remaining: 0,
             security,
             local_hostname,
+            keyboard_modes: 0,
         }
+    }
+
+    /// Call when the terminal's stack of keyboard modes has been emptied.
+    pub fn forget_keyboard_modes(&mut self) {
+        self.keyboard_modes = 0;
     }
 
     pub fn update_security(&mut self, security: SecurityConfig) {
@@ -155,8 +165,7 @@ impl SecurityAndExtensionFilter {
                         j += 1;
                     }
                     if j < max_end && (0x40..=0x7E).contains(&input[j]) {
-                        let final_byte = input[j];
-                        if final_byte != b't' || !self.security.block_window_queries {
+                        if !csi_needs_attention(&input[i + 2..=j]) {
                             if copied {
                                 scratch_out.extend_from_slice(&input[i..=j]);
                             }
@@ -176,6 +185,7 @@ impl SecurityAndExtensionFilter {
             let b = input[i];
             i += 1;
             local_events.clear();
+            let out_before = scratch_out.len();
             let is_utf8_cont = match self.state {
                 State::Ground | State::Osc | State::Dcs | State::Apc => {
                     if self.utf8_remaining > 0 && (0x80..=0xBF).contains(&b) {
@@ -240,6 +250,13 @@ impl SecurityAndExtensionFilter {
                         self.buf.clear();
                         self.state = State::Apc;
                     }
+                    // SOS and PM strings: nothing uses them, and their text
+                    // must not be taken for output.
+                    b'X' | b'^' => {
+                        self.buf.clear();
+                        self.buf.push(b);
+                        self.state = State::Apc;
+                    }
                     0x1B => {
                         scratch_out.push(0x1B);
                     }
@@ -247,6 +264,10 @@ impl SecurityAndExtensionFilter {
                         scratch_out.push(0x1B);
                         scratch_out.push(b);
                         self.state = State::Ground;
+                        if b == b'c' {
+                            self.keyboard_modes = 0;
+                            local_events.push(VtEvent::Control(TermControl::FullReset));
+                        }
                     }
                 },
                 State::Csi => {
@@ -268,7 +289,13 @@ impl SecurityAndExtensionFilter {
                     } else {
                         self.buf.push(b);
                         if (0x40..=0x7E).contains(&b) {
-                            Self::handle_csi_buf(&self.security, &self.buf, scratch_out, &mut local_events);
+                            Self::handle_csi_buf(
+                                &self.security,
+                                &self.buf,
+                                &mut self.keyboard_modes,
+                                scratch_out,
+                                &mut local_events,
+                            );
                             self.buf.clear();
                             self.state = State::Ground;
                         }
@@ -279,7 +306,7 @@ impl SecurityAndExtensionFilter {
                 }
                 State::Osc => match b {
                     0x07 | 0x9C => {
-                        Self::handle_osc_buf(&self.security, &self.local_hostname, &self.buf, scratch_out, &mut local_events);
+                        Self::handle_osc_buf(&self.security, &self.local_hostname, &self.buf, b"\x07", scratch_out, &mut local_events);
                         self.buf.clear();
                         self.state = State::Ground;
                     }
@@ -297,7 +324,7 @@ impl SecurityAndExtensionFilter {
                 },
                 State::OscEscape => match b {
                     b'\\' => {
-                        Self::handle_osc_buf(&self.security, &self.local_hostname, &self.buf, scratch_out, &mut local_events);
+                        Self::handle_osc_buf(&self.security, &self.local_hostname, &self.buf, b"\x1b\\", scratch_out, &mut local_events);
                         self.buf.clear();
                         self.state = State::Ground;
                     }
@@ -336,18 +363,12 @@ impl SecurityAndExtensionFilter {
                         self.buf.clear();
                         self.state = State::Ground;
                     }
+                    // Any other escape sequence cuts the string short.
                     _ => {
-                        if self.buf.len() + 2 <= MAX_DCS_APC_LEN {
-                            self.buf.push(0x1B);
-                            self.buf.push(b);
-                            self.state = State::Dcs;
-                        } else {
-                            self.buf.clear();
-                            self.state = State::Ground;
-                            local_events.push(VtEvent::SecurityBlocked(
-                                "Oversized DCS sequence dropped".to_string(),
-                            ));
-                        }
+                        self.buf.clear();
+                        self.state = State::Escape;
+                        i -= 1;
+                        continue;
                     }
                 },
                 State::Apc if is_utf8_cont => {
@@ -377,25 +398,21 @@ impl SecurityAndExtensionFilter {
                         self.buf.clear();
                         self.state = State::Ground;
                     }
+                    // Any other escape sequence cuts the string short.
                     _ => {
-                        if self.buf.len() + 2 <= MAX_DCS_APC_LEN {
-                            self.buf.push(0x1B);
-                            self.buf.push(b);
-                            self.state = State::Apc;
-                        } else {
-                            self.buf.clear();
-                            self.state = State::Ground;
-                            local_events.push(VtEvent::SecurityBlocked(
-                                "Oversized APC sequence dropped".to_string(),
-                            ));
-                        }
+                        self.buf.clear();
+                        self.state = State::Escape;
+                        i -= 1;
+                        continue;
                     }
                 },
             }
 
             let off = scratch_out.len();
             for ev in local_events.drain(..) {
-                events.push((off, ev));
+                // The main screen has to be looked at before it is hidden.
+                let before = ev == VtEvent::Control(TermControl::AltScreenEnter);
+                events.push((if before { out_before } else { off }, ev));
             }
         }
 
@@ -428,27 +445,97 @@ impl SecurityAndExtensionFilter {
     fn handle_csi_buf(
         security: &SecurityConfig,
         buf: &[u8],
+        keyboard_modes: &mut usize,
         out: &mut Vec<u8>,
         events: &mut Vec<VtEvent>,
     ) {
-        if security.block_window_queries && buf.last() == Some(&b't') {
-            let params_str = String::from_utf8_lossy(&buf[..buf.len() - 1]);
-            let first = params_str.split(';').next().unwrap_or("");
-            if matches!(first, "14" | "18" | "19" | "20" | "21") {
-                events.push(VtEvent::SecurityBlocked(format!(
-                    "Blocked XTWINOPS CSI {params_str}t query"
-                )));
-                return;
-            }
+        let mut control = |c| events.push(VtEvent::Control(c));
+        let pass = |out: &mut Vec<u8>| {
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(buf);
+        };
+        if !csi_needs_attention(buf) {
+            return pass(out);
         }
-        out.extend_from_slice(b"\x1b[");
-        out.extend_from_slice(buf);
+        let (&last, body) = buf.split_last().expect("a CSI ends in its final byte");
+        let text = String::from_utf8_lossy(body);
+        match (body.first().copied(), last) {
+            // Reports of the window title let output type into the shell.
+            // Sizes are harmless: apps can read them from the PTY too.
+            (_, b't') => {
+                let first = text.split(';').next().unwrap_or("");
+                match first {
+                    "16" => control(TermControl::QueryCellSize),
+                    "20" | "21" if security.block_window_queries => {
+                        events.push(VtEvent::SecurityBlocked(format!(
+                            "Blocked XTWINOPS CSI {text}t query"
+                        )));
+                    }
+                    _ => pass(out),
+                }
+            }
+            (Some(b'?'), b'h' | b'l') => {
+                let on = last == b'h';
+                let mut modes: Vec<&str> = Vec::new();
+                for mode in text[1..].split(';') {
+                    match mode {
+                        "2026" => control(if on { TermControl::SyncBegin } else { TermControl::SyncEnd }),
+                        "2031" => control(TermControl::ColorSchemeUpdates(on)),
+                        "47" | "1047" | "1049" => {
+                            control(if on { TermControl::AltScreenEnter } else { TermControl::AltScreenLeave });
+                            modes.push("1049");
+                        }
+                        _ => modes.push(mode),
+                    }
+                }
+                if !modes.is_empty() {
+                    out.extend_from_slice(b"\x1b[?");
+                    out.extend_from_slice(modes.join(";").as_bytes());
+                    out.push(last);
+                }
+            }
+            (Some(b'?'), b'n') if text == "?996" => control(TermControl::QueryColorScheme),
+            (Some(b'?'), b'p') if matches!(&*text, "?2026$" | "?2031$") => {
+                control(TermControl::QueryMode(text[1..text.len() - 1].parse().unwrap_or(0)));
+            }
+            (Some(b'>'), b'q') => control(TermControl::QueryVersion),
+            (Some(b'>'), b'm') => {
+                let mut parts = text[1..].split(';');
+                match parts.next() {
+                    Some("4") => {
+                        let level = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        control(TermControl::ModifyOtherKeys(level));
+                    }
+                    Some("") => control(TermControl::ModifyOtherKeys(0)),
+                    _ => {}
+                }
+            }
+            (Some(b'?'), b'm') if text == "?4" => control(TermControl::QueryModifyOtherKeys),
+            (Some(b'>'), b'u') => {
+                if *keyboard_modes < MAX_KEYBOARD_MODES {
+                    *keyboard_modes += 1;
+                    pass(out);
+                }
+            }
+            (Some(b'<'), b'u') => {
+                let n = text[1..].parse::<usize>().unwrap_or(1).max(1);
+                *keyboard_modes = keyboard_modes.saturating_sub(n);
+                pass(out);
+            }
+            // Soft reset (DECSTR), which the terminal library doesn't know:
+            // everything it resets, without moving the cursor.
+            (Some(b'!'), b'p') => {
+                out.extend_from_slice(b"\x1b[0m\x0f\x1b(B\x1b[4l\x1b[?1;6l\x1b[?7;25h\x1b7\x1b[r\x1b8");
+            }
+            _ => pass(out),
+        }
     }
 
     fn handle_osc_buf(
         security: &SecurityConfig,
         local_hostname: &str,
         buf: &[u8],
+        end: &[u8],
         out: &mut Vec<u8>,
         events: &mut Vec<VtEvent>,
     ) {
@@ -457,7 +544,7 @@ impl SecurityAndExtensionFilter {
             // Bare OSC without ';' — pass through if harmless
             out.extend_from_slice(b"\x1b]");
             out.extend_from_slice(buf);
-            out.push(0x07);
+            out.extend_from_slice(end);
             return;
         };
 
@@ -477,7 +564,7 @@ impl SecurityAndExtensionFilter {
                 out.extend_from_slice(code_str.as_bytes());
                 out.push(b';');
                 out.extend_from_slice(clean.as_bytes());
-                out.push(0x07);
+                out.extend_from_slice(end);
             }
             "7" => {
                 if let Some(path) = parse_osc7_path(local_hostname, payload) {
@@ -499,7 +586,7 @@ impl SecurityAndExtensionFilter {
                         out.extend_from_slice(params.as_bytes());
                         out.push(b';');
                         out.extend_from_slice(uri.as_bytes());
-                        out.push(0x07);
+                        out.extend_from_slice(end);
                     } else {
                         events.push(VtEvent::SecurityBlocked(format!(
                             "Blocked OSC 8 disallowed URL scheme: {uri}"
@@ -512,6 +599,24 @@ impl SecurityAndExtensionFilter {
                     if let Some(progress) = parse_osc9_progress(rest) {
                         events.push(VtEvent::Progress(progress));
                     }
+                } else if !is_conemu_command(payload) {
+                    push_notification(None, payload, events);
+                }
+            }
+            "777" => {
+                if let Some(rest) = payload.strip_prefix("notify;") {
+                    let (title, body) = rest.split_once(';').unwrap_or(("", rest));
+                    push_notification(Some(title), body, events);
+                }
+            }
+            "99" => {
+                // Only the plain form of kitty's notifications: one piece of text.
+                if let Some((params, body)) = payload.split_once(';') {
+                    let param = |key: &str| params.split(':').find_map(|p| p.strip_prefix(key));
+                    let kind = param("p=").unwrap_or("title");
+                    if param("e=") != Some("1") && matches!(kind, "title" | "body") {
+                        push_notification(None, body, events);
+                    }
                 }
             }
             "52" => {
@@ -519,13 +624,23 @@ impl SecurityAndExtensionFilter {
             }
             "133" => {
                 if let Some(mark) = parse_osc133(payload) {
+                    if mark == PromptMark::CommandExecuted {
+                        let cmd = payload.split(';').find_map(|p| p.strip_prefix("cmdline_url="));
+                        if let Some(cmd) = cmd.and_then(percent_decode) {
+                            events.push(VtEvent::CommandLine(cmd));
+                        }
+                    }
+                    if mark == PromptMark::CommandInputStart {
+                        let on = payload.split(';').any(|p| p == "lines=shell");
+                        events.push(VtEvent::Control(TermControl::ShellMovesLines(on)));
+                    }
                     events.push(VtEvent::PromptMark(mark));
                 }
             }
             _ => {
                 out.extend_from_slice(b"\x1b]");
                 out.extend_from_slice(buf);
-                out.push(0x07);
+                out.extend_from_slice(end);
             }
         }
     }
@@ -561,6 +676,63 @@ impl SecurityAndExtensionFilter {
             events.push(VtEvent::KittyGraphicsChunk(payload.to_vec()));
         }
     }
+}
+
+/// Whether a CSI sequence (parameters and final byte) is one the filter answers,
+/// blocks or rewrites. The common ones (colours, cursor moves) are not.
+#[inline]
+fn csi_needs_attention(buf: &[u8]) -> bool {
+    matches!(buf[0], b'>' | b'<' | b'!')
+        || buf[buf.len() - 1] == b't'
+        || (buf[0] == b'?' && private_mode_needs_attention(buf))
+}
+
+fn private_mode_needs_attention(buf: &[u8]) -> bool {
+    let (last, body) = (buf[buf.len() - 1], &buf[1..buf.len() - 1]);
+    match last {
+        b'h' | b'l' => body
+            .split(|&b| b == b';')
+            .any(|m| matches!(m, b"2026" | b"2031" | b"47" | b"1047" | b"1049")),
+        b'n' => body == b"996",
+        b'p' => matches!(body, b"2026$" | b"2031$"),
+        b'm' => body == b"4",
+        _ => false,
+    }
+}
+
+/// ConEmu uses OSC 9 followed by a number for its own commands.
+fn is_conemu_command(payload: &str) -> bool {
+    let digits = payload.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=2).contains(&digits) && matches!(payload.as_bytes().get(digits), None | Some(b';'))
+}
+
+fn push_notification(title: Option<&str>, body: &str, events: &mut Vec<VtEvent>) {
+    let clean = |s: &str| -> String {
+        let s = s.replace(['\n', '\r', '\t'], " ");
+        sanitize_title(&s).chars().take(MAX_NOTIFICATION_CHARS).collect()
+    };
+    let title = title.map(clean).filter(|t| !t.trim().is_empty());
+    let body = clean(body);
+    if title.is_some() || !body.trim().is_empty() {
+        events.push(VtEvent::Notification { title, body });
+    }
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn handle_osc52(security: &SecurityConfig, payload: &str, events: &mut Vec<VtEvent>) {
@@ -611,7 +783,8 @@ fn parse_osc7_path(local_hostname: &str, payload: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    url.to_file_path().ok()
+    // (The library's own conversion refuses any host name but "localhost".)
+    percent_decode(url.path()).map(PathBuf::from)
 }
 
 fn is_allowed_url_scheme(security: &SecurityConfig, uri: &str) -> bool {
@@ -639,8 +812,15 @@ pub fn sanitize_title(raw: &str) -> String {
 fn parse_osc133(payload: &str) -> Option<PromptMark> {
     let mut parts = payload.split(';');
     let kind = parts.next()?;
+    let continuation = matches!(kind, "A" | "B" | "P") && payload.split(';').any(|p| p == "k=s");
     match kind {
-        "A" => Some(PromptMark::PromptStart),
+        "A" | "P" if continuation => Some(PromptMark::ContinuationStart),
+        "B" if continuation => Some(PromptMark::ContinuationEnd),
+        "A" => Some(PromptMark::PromptStart(match payload.split(';').find_map(|p| p.strip_prefix("redraw=")) {
+            Some("0") => PromptRedraw::Nothing,
+            Some("last") => PromptRedraw::LastLine,
+            _ => PromptRedraw::All,
+        })),
         "B" => Some(PromptMark::CommandInputStart),
         "C" => Some(PromptMark::CommandExecuted),
         "D" => {

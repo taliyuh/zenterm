@@ -71,7 +71,9 @@ pub fn run() -> glib::ExitCode {
 
         apply_color_scheme_to_adw(&initial_cfg_startup);
         sync_dark_css(&dark_p);
-        register_app_accels(app);
+        for problem in crate::shortcuts::apply(app, &initial_cfg_startup.keybindings) {
+            eprintln!("zenterm: {problem}");
+        }
 
         let restore_action = gtk4::gio::SimpleAction::new_stateful(
             "restore-session",
@@ -114,6 +116,17 @@ pub fn run() -> glib::ExitCode {
             }
         });
         app.add_action(&restore_action);
+
+        // Clicking a notification shows the pane it came from.
+        let show_pane = gtk4::gio::SimpleAction::new("show-pane", Some(glib::VariantTy::UINT64));
+        let windows_show = Rc::clone(&windows_startup);
+        show_pane.connect_activate(move |_, id| {
+            if let Some(id) = id.and_then(|v| v.get::<u64>()) {
+                let windows = windows_show.borrow().clone();
+                let _ = windows.iter().any(|w| w.show_pane(id));
+            }
+        });
+        app.add_action(&show_pane);
 
         let style_mgr = adw::StyleManager::default();
         let windows_theme = Rc::clone(&windows_startup);
@@ -188,7 +201,7 @@ pub fn run() -> glib::ExitCode {
                 zw.spawn_tab(None, None);
             }
         }
-        zw.window.present();
+        zw.present_new();
         let zw_focus = zw.clone();
         glib::idle_add_local_once(move || {
             zw_focus.focus_active_pane();
@@ -238,7 +251,7 @@ pub fn run() -> glib::ExitCode {
             standalone,
         );
         zw.spawn_tab(None, None);
-        zw.window.present();
+        zw.present_new();
         let zw_focus = zw.clone();
         glib::idle_add_local_once(move || {
             zw_focus.focus_active_pane();
@@ -278,6 +291,11 @@ pub fn run() -> glib::ExitCode {
                         sync_dark_css(dp);
                     }
                     sync_restore_action_state(&app_watch, new_cfg.tabs.restore_session);
+                    if let Some(problem) = crate::shortcuts::apply(&app_watch, &new_cfg.keybindings).first() {
+                        if let Some(w) = windows_watch.borrow().first() {
+                            w.show_hud(problem.clone());
+                        }
+                    }
                     if !new_cfg.tabs.restore_session {
                         clear_session();
                         *last_saved_watch.borrow_mut() = None;
@@ -401,7 +419,7 @@ fn restore_saved_session(
         let idx = saved_win.active_tab.min((n - 1) as usize) as i32;
         let page = zw.tab_view.nth_page(idx);
         zw.tab_view.set_selected_page(&page);
-        zw.window.present();
+        zw.present_new();
         let zw_focus = zw.clone();
         glib::idle_add_local_once(move || {
             zw_focus.focus_active_pane();
@@ -534,7 +552,17 @@ fn create_window(
     let win_weak = zw.window.downgrade();
     let cfg_close = Arc::clone(&cfg_mgr);
     let last_saved_close = Rc::clone(&last_saved_toml);
-    zw.window.connect_close_request(move |_| {
+    zw.window.connect_close_request(move |window| {
+        let this = windows_rm.borrow().iter().find(|w| w.window == *window).cloned();
+        if let Some(zw) = this.filter(|zw| !zw.programs_to_ask_about(&zw.all_panes()).is_empty()) {
+            zw.ask_to_close("Close Window?", &zw.all_panes(), |zw, yes| {
+                if yes {
+                    zw.close_confirmed.set(true);
+                    zw.window.close();
+                }
+            });
+            return glib::Propagation::Stop;
+        }
         let cfg = cfg_close.lock().unwrap().config().clone();
         persist_windows(&windows_rm.borrow(), &cfg, standalone, &last_saved_close);
         if let Some(target) = win_weak.upgrade() {
@@ -580,57 +608,6 @@ fn sync_dark_css(dark_provider: &gtk4::CssProvider) {
         );
     } else {
         gtk4::style_context_remove_provider_for_display(&display, dark_provider);
-    }
-}
-
-fn register_app_accels(app: &adw::Application) {
-    app.set_accels_for_action("win.new-tab", &["<Ctrl><Shift>t"]);
-    app.set_accels_for_action("win.new-window", &["<Ctrl><Shift>n"]);
-    app.set_accels_for_action("win.close-tab", &["<Ctrl><Shift>w"]);
-    app.set_accels_for_action("win.split-horizontal", &["<Ctrl><Shift>e"]);
-    app.set_accels_for_action("win.split-vertical", &["<Ctrl><Shift>o"]);
-    app.set_accels_for_action("win.toggle-zoom", &["<Ctrl><Shift>z"]);
-    app.set_accels_for_action("win.focus-left", &["<Alt>Left"]);
-    app.set_accels_for_action("win.focus-right", &["<Alt>Right"]);
-    app.set_accels_for_action("win.focus-up", &["<Alt>Up"]);
-    app.set_accels_for_action("win.focus-down", &["<Alt>Down"]);
-    app.set_accels_for_action("win.resize-left", &["<Ctrl><Alt>Left"]);
-    app.set_accels_for_action("win.resize-right", &["<Ctrl><Alt>Right"]);
-    app.set_accels_for_action("win.resize-up", &["<Ctrl><Alt>Up"]);
-    app.set_accels_for_action("win.resize-down", &["<Ctrl><Alt>Down"]);
-    app.set_accels_for_action("win.swap-left", &["<Alt><Shift>Left"]);
-    app.set_accels_for_action("win.swap-right", &["<Alt><Shift>Right"]);
-    app.set_accels_for_action("win.swap-up", &["<Alt><Shift>Up"]);
-    app.set_accels_for_action("win.swap-down", &["<Alt><Shift>Down"]);
-    app.set_accels_for_action("win.break-pane-to-tab", &["<Ctrl><Shift>b"]);
-    app.set_accels_for_action("win.join-tab-picker", &["<Ctrl><Shift>j"]);
-    app.set_accels_for_action("win.tile-selected-tabs", &["<Ctrl><Shift>g"]);
-    app.set_accels_for_action("win.equalize-splits", &["<Ctrl><Shift>equal", "<Ctrl><Shift>plus"]);
-    app.set_accels_for_action("win.rotate-split", &["<Ctrl><Shift>k"]);
-    app.set_accels_for_action("win.cycle-layout", &["<Ctrl><Shift>l"]);
-    app.set_accels_for_action("win.toggle-broadcast", &["<Ctrl><Shift>i"]);
-    app.set_accels_for_action("win.prev-prompt", &["<Ctrl><Shift>Up"]);
-    app.set_accels_for_action("win.next-prompt", &["<Ctrl><Shift>Down"]);
-    app.set_accels_for_action("win.command-palette", &["<Ctrl><Shift>p"]);
-    app.set_accels_for_action("win.history-search", &["<Ctrl><Shift>r"]);
-    app.set_accels_for_action("win.docker-picker", &["<Ctrl><Shift>d"]);
-    app.set_accels_for_action("win.find", &["<Ctrl><Shift>f"]);
-    app.set_accels_for_action("win.quick-select", &["<Ctrl><Shift>space"]);
-    app.set_accels_for_action("win.copy", &["<Ctrl><Shift>c"]);
-    app.set_accels_for_action("win.paste", &["<Ctrl><Shift>v"]);
-    app.set_accels_for_action("win.copy-all", &["<Ctrl><Shift>a"]);
-    app.set_accels_for_action("win.copy-last-output", &["<Ctrl><Shift>y"]);
-    app.set_accels_for_action("win.prev-tab", &["<Ctrl>Page_Up"]);
-    app.set_accels_for_action("win.next-tab", &["<Ctrl>Page_Down"]);
-    app.set_accels_for_action("win.font-inc", &["<Ctrl>equal", "<Ctrl>plus"]);
-    app.set_accels_for_action("win.font-dec", &["<Ctrl>minus"]);
-    app.set_accels_for_action("win.font-reset", &["<Ctrl>0"]);
-    app.set_accels_for_action("win.settings", &["<Ctrl>comma"]);
-
-    for i in 1..=9 {
-        let action = format!("win.tab-{i}");
-        let accel = format!("<Ctrl>{i}");
-        app.set_accels_for_action(&action, &[&accel]);
     }
 }
 

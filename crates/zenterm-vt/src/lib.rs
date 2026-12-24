@@ -1,5 +1,7 @@
 pub mod firewall;
 pub mod images;
+mod keys;
+mod prompt_move;
 pub mod session;
 pub mod types;
 
@@ -40,6 +42,8 @@ mod tests {
             "\u{276F}".as_bytes(), "\u{1F680}".as_bytes(), "\u{9C}".as_bytes(), b"\x9b", b"\x9d",
             b"\xc3", b"\x80", b"\x1b]8;;https://x.y\x1b\\", b"\x1b[21t", b"\x7f", b"\x00", b"\x1b",
             "\u{0441}\u{043B}".as_bytes(), b"\x1b]133;A\x07", b"\x1bP$qm\x1b\\",
+            b"\x1b[?2026h", b"\x1b[?2026l", b"\x1b[?1049;2004h", b"\x1b[?25;2026l", b"\x1b[>4;2m", b"\x1b[>1u",
+            b"\x1b[<u", b"\x1b[!p", b"\x1bc", b"\x1bP", b"\x1b_G", b"\x1bX", b"\x1b[?996n", b"\x1b[16t",
         ];
         let mut seed = 0x2545F4914F6CDD1Du64;
         for _ in 0..300 {
@@ -69,12 +73,13 @@ mod tests {
     fn firewall_blocks_xtwinops_and_decrqss() {
         let mut fw = SecurityAndExtensionFilter::new(SecurityConfig::default());
         let (out, events) = fw.process(b"\x1b[21t\x1b[18t\x1bP$qm\x1b\\ok");
-        assert_eq!(out, b"ok");
+        // Reading the title back is blocked; the size is no secret.
+        assert_eq!(out, b"\x1b[18tok");
         let blocked_count = events
             .iter()
             .filter(|e| matches!(e, VtEvent::SecurityBlocked(_)))
             .count();
-        assert_eq!(blocked_count, 3);
+        assert_eq!(blocked_count, 2);
     }
 
     #[test]
@@ -91,7 +96,7 @@ mod tests {
 
         assert!(all_events.iter().any(|e| matches!(e, VtEvent::TitleChanged(Some(t)) if t == "hievil")));
         assert!(all_events.iter().any(|e| matches!(e, VtEvent::CwdChanged(p) if p == &PathBuf::from("/tmp/my dir"))));
-        assert!(all_events.iter().any(|e| matches!(e, VtEvent::PromptMark(PromptMark::PromptStart))));
+        assert!(all_events.iter().any(|e| matches!(e, VtEvent::PromptMark(PromptMark::PromptStart(_)))));
         assert!(all_events.iter().any(|e| matches!(e, VtEvent::PromptMark(PromptMark::CommandFinished { exit_code: Some(42) }))));
         assert!(all_events.iter().any(|e| matches!(e, VtEvent::Progress(ProgressState::Normal(75)))));
     }
@@ -508,7 +513,7 @@ mod tests {
         let mut store = ImageStore::new(1024);
         let huge = vec![0u8; 2048];
         let huge_b64 = base64::engine::general_purpose::STANDARD.encode(&huge);
-        store.handle_kitty_chunk(format!("a=T,f=32,s=16,v=32;{huge_b64}").as_bytes(), 0, 0);
+        store.handle_kitty_chunk(format!("a=T,f=32,s=16,v=32;{huge_b64}").as_bytes(), 0, 0, false);
         assert_eq!(store.image_count(), 0);
         assert_eq!(store.total_bytes, 0);
     }
@@ -638,11 +643,14 @@ mod tests {
         assert_eq!(s.current_prompt_input(), None);
     }
 
-    #[test]
-    fn fast_vt_path_matches_reference_alacritty_term() {
+    /// Feeds the pieces in chunks of odd sizes and says how the result differs
+    /// from the terminal library fed the plain way.
+    fn difference_from_reference(pieces: &[&[u8]], selection: usize, mut seed: u64) -> Option<String> {
         use alacritty_terminal::event::VoidListener;
         use alacritty_terminal::grid::Dimensions;
-        use alacritty_terminal::term::{Config as TermConfig, Term};
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        use alacritty_terminal::term::{Config as TermConfig, Osc52, Term};
         use alacritty_terminal::vte::ansi::Processor;
 
         #[derive(Clone, Copy)]
@@ -653,6 +661,60 @@ mod tests {
             fn columns(&self) -> usize { self.0 }
         }
 
+        let stream = pieces.concat();
+        let mut sess = TerminalSession::new(40, 12, 30, SecurityConfig::default(), PasteConfig::default());
+        let (sanitized, _) = SecurityAndExtensionFilter::new(SecurityConfig::default()).process(&stream);
+        let mut tcfg = TermConfig::default();
+        tcfg.scrolling_history = 30;
+        tcfg.osc52 = Osc52::Disabled;
+        let mut ref_term = Term::new(tcfg, &Dims(40, 12), VoidListener);
+        let mut ref_proc: Processor = Processor::new();
+
+        // A selection made before the output (every click leaves one, even
+        // if it is empty) must not change how the output is parsed.
+        if selection % 2 == 1 {
+            sess.start_simple_selection(3, 2);
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(2), Column(3)), Side::Left);
+            if selection % 4 == 3 {
+                sess.update_selection(9, 6);
+                sel.update(Point::new(Line(6), Column(9)), Side::Right);
+            }
+            ref_term.selection = Some(sel);
+        }
+        ref_proc.advance(&mut ref_term, &sanitized);
+
+        // Includes 1-byte chunks and split UTF-8 and escape sequences.
+        let mut off = 0;
+        while off < stream.len() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let end = (off + 1 + (seed as usize % 29)).min(stream.len());
+            sess.feed(&stream[off..end]);
+            off = end;
+        }
+
+        let (g1, g2) = (sess.debug_grid(), ref_term.grid());
+        let state = |g: &alacritty_terminal::grid::Grid<_>, sel: Option<String>| {
+            format!("history {}, cursor {:?}, wrap {}, selected {sel:?}", g.history_size(), g.cursor.point, g.cursor.input_needs_wrap)
+        };
+        let (s1, s2) = (state(g1, sess.selected_text()), state(g2, ref_term.selection_to_string()));
+        if s1 != s2 {
+            return Some(format!("{s1} / {s2}"));
+        }
+        for l in -(g1.history_size() as i32)..g1.screen_lines() as i32 {
+            for c in 0..g1.columns() {
+                let (c1, c2) = (&g1[Line(l)][Column(c)], &g2[Line(l)][Column(c)]);
+                if c1 != c2 {
+                    return Some(format!("cell ({l}, {c}): {c1:?} / {c2:?}"));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn fast_vt_path_matches_reference_alacritty_term() {
         let pieces: &[&[u8]] = &[
             b"hello world ",
             b"0123456789abcdef",
@@ -674,77 +736,67 @@ mod tests {
             b"e\xcc\x81",
             b"\x1b]8;id=1;https://example.com\x07link\x1b]8;;\x07",
             b"end_of_line_wrap_padding_1234567890",
+            b"\x1b[7b",
+            b"=\x1b[60b",
+            b"\x1b[b",
+            b"\x1b[3;9r",
+            b"\x1b[r",
+            b"\x1b[4;7H",
+            b"\x1bM",
+            b"\x1b[2L",
+            b"\x1b[3M",
+            b"\x1b[2S",
+            b"\x1b[T",
+            b"\x1b[J",
+            b"\x1b[2J",
+            b"\x1b[?1049h",
+            b"\x1b[?1049l",
+            b"\x1b[?7l",
+            b"\x1b[?7h",
+            b"\x1b7",
+            b"\x1b8",
+            b"\x1b[4:3m\x1b[58:2::255:0:0mcurly\x1b[59m",
+            b"\x1b[12X",
+            b"\x1b[5P",
+            b"\x1b[6@",
+            b"\x1b[?6h",
+            b"\x1b[?6l",
+            b"\x1b[!p",
+            b"\x1bc",
+            b"\x1b(0",
+            b"\x0e",
+            b"\x0f",
+            b"\x1b)0",
+            b"\x7f",
+            b"\xff",
+            b"\x00",
         ];
 
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        for case_idx in 0..220 {
-            let mut stream = Vec::new();
-            for _ in 0..45 {
+        for case in 0..3000 {
+            let mut chosen: Vec<&[u8]> = Vec::new();
+            for _ in 0..60 {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                stream.extend_from_slice(pieces[(seed % pieces.len() as u64) as usize]);
+                chosen.push(pieces[(seed % pieces.len() as u64) as usize]);
             }
-
-            let mut sess = TerminalSession::new(40, 12, 200, SecurityConfig::default(), PasteConfig::default());
-            let mut fw = SecurityAndExtensionFilter::new(SecurityConfig::default());
-            let (sanitized, _) = fw.process(&stream);
-
-            let mut tcfg = TermConfig::default();
-            tcfg.scrolling_history = 200;
-            tcfg.osc52 = alacritty_terminal::term::Osc52::Disabled;
-            let mut ref_term = Term::new(tcfg, &Dims(40, 12), VoidListener);
-            let mut ref_proc: Processor = Processor::new();
-
-            // A selection made before the output (every click leaves one, even
-            // if it is empty) must not change how the output is parsed.
-            if case_idx % 2 == 1 {
-                use alacritty_terminal::index::{Column, Line, Point, Side};
-                use alacritty_terminal::selection::{Selection, SelectionType};
-                sess.start_simple_selection(3, 2);
-                let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(2), Column(3)), Side::Left);
-                if case_idx % 4 == 3 {
-                    sess.update_selection(9, 6);
-                    sel.update(Point::new(Line(6), Column(9)), Side::Right);
-                }
-                ref_term.selection = Some(sel);
+            if difference_from_reference(&chosen, case, seed).is_none() {
+                continue;
             }
-            ref_proc.advance(&mut ref_term, &sanitized);
-
-            // Feed in varying chunk sizes (including 1-byte and split-UTF8/CSI chunks).
-            let mut off = 0;
-            while off < stream.len() {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let chunk_len = 1 + (seed as usize % 29);
-                let end = (off + chunk_len).min(stream.len());
-                sess.feed(&stream[off..end]);
-                off = end;
-            }
-
-            let g1 = sess.debug_grid();
-            let g2 = ref_term.grid();
-            assert_eq!(g1.history_size(), g2.history_size(), "history mismatch on case {case_idx}");
-            assert_eq!(g1.cursor.point, g2.cursor.point, "cursor point mismatch on case {case_idx}");
-            assert_eq!(sess.selected_text(), ref_term.selection_to_string(), "selection mismatch on case {case_idx}");
-            assert_eq!(g1.cursor.input_needs_wrap, g2.cursor.input_needs_wrap, "wrap flag mismatch on case {case_idx}");
-            let top = -(g1.history_size() as i32);
-            let bot = g1.screen_lines() as i32;
-            for l in top..bot {
-                use alacritty_terminal::index::{Column, Line};
-                let r1 = &g1[Line(l)];
-                let r2 = &g2[Line(l)];
-                for c in 0..g1.columns() {
-                    let c1 = &r1[Column(c)];
-                    let c2 = &r2[Column(c)];
-                    assert_eq!(
-                        (c1.c, c1.fg, c1.bg, c1.flags, &c1.extra),
-                        (c2.c, c2.fg, c2.bg, c2.flags, &c2.extra),
-                        "cell ({l}, {c}) mismatch on case {case_idx}"
-                    );
+            // Drop every piece the difference doesn't need.
+            let mut i = 0;
+            while i < chosen.len() {
+                let mut fewer = chosen.clone();
+                fewer.remove(i);
+                if difference_from_reference(&fewer, case, seed).is_some() {
+                    chosen = fewer;
+                } else {
+                    i += 1;
                 }
             }
+            let diff = difference_from_reference(&chosen, case, seed).unwrap();
+            panic!("case {case}: {}\n{diff}", chosen.concat().escape_ascii());
         }
     }
 
@@ -845,5 +897,396 @@ mod tests {
                 assert!(cell.selected(), "col {col}, drag {from} -> {to}");
             }
         }
+    }
+
+    fn replies(s: &mut TerminalSession, bytes: &[u8]) -> String {
+        let events = s.feed(bytes);
+        let reply = events.into_iter().filter_map(|e| match e {
+            VtEvent::PtyWrite(t) => Some(t),
+            _ => None,
+        });
+        reply.collect::<String>().replace('\x1b', "^")
+    }
+
+    fn screen(s: &TerminalSession) -> Vec<String> {
+        let snap = s.snapshot(&ThemePalette::dark(&AppearanceConfig::default()), None, None);
+        (0..snap.rows).map(|r| row_text(&snap, r).trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn repeats_the_last_character_after_fast_text() {
+        let mut s = sized_session(30, 3);
+        s.feed(b"abc\x1b[4bd\r\n-");
+        s.feed(b"\x1b[");
+        s.feed(b"9b|");
+        assert_eq!(screen(&s)[..2], ["abcccccd", "----------|"]);
+    }
+
+    #[test]
+    fn answers_what_apps_ask_at_startup() {
+        let mut s = make_session();
+        let dark = ThemePalette::dark(&AppearanceConfig::default());
+        assert_eq!(s.set_theme(&dark), None);
+        s.set_cell_size(9, 18);
+        let bg = format!("^]11;rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}\x07", dark.bg.r, dark.bg.g, dark.bg.b);
+        // In the order they were asked: apps take the last reply as the end.
+        let got = replies(&mut s, b"\x1b]11;?\x07\x1b[>0q\x1b[?996n\x1b[?2026$p\x1b[?2031$p\x1b[?u\x1b[c");
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(got, format!("{bg}^P>|zenterm({version})^\\^[?997;1n^[?2026;2$y^[?2031;2$y^[?0u^[?6c"));
+        assert_eq!(replies(&mut s, b"\x1b[14t\x1b[16t\x1b[18t\x1b[21t"), "^[4;432;720t^[6;18;9t^[8;24;80t");
+        // A colour the app set itself.
+        assert_eq!(replies(&mut s, b"\x1b]10;#112233\x07\x1b]10;?\x1b\\"), "^]10;rgb:1111/2222/3333^\\");
+        assert_eq!(replies(&mut s, b"\x1b[>4;2m\x1b[?4m\x1b[>4m\x1b[?4m"), "^[>4;2m^[>4;0m");
+
+        let light = ThemePalette::light(&AppearanceConfig::default());
+        assert_eq!(s.set_theme(&light), None, "nobody asked");
+        s.feed(b"\x1b[?2031h");
+        assert_eq!(s.set_theme(&light), None, "no change");
+        assert_eq!(s.set_theme(&dark).as_deref(), Some("\x1b[?997;1n"));
+    }
+
+    #[test]
+    fn half_drawn_frames_are_held_back() {
+        let mut s = sized_session(20, 3);
+        let _ = s.set_theme(&ThemePalette::dark(&AppearanceConfig::default()));
+        s.feed(b"one");
+        assert!(!s.is_frame_incomplete());
+        s.feed(b"\x1b[?2026h\r\x1b[Ktw");
+        assert!(s.is_frame_incomplete());
+        assert!(s.take_held_frame().is_err(), "nothing newer to show");
+        // The next frame starts before the redraw came: the finished one is kept.
+        s.feed(b"o\x1b[?2026l\x1b[?2026h\r\x1b[Kthr");
+        let held = s.take_held_frame().unwrap();
+        assert_eq!(row_text(&held, 0).trim_end(), "two");
+        assert!(s.take_held_frame().is_err());
+        s.feed(b"ee\x1b[?2026l");
+        assert!(!s.is_frame_incomplete());
+        assert_eq!(screen(&s)[0], "three");
+        // An app that never finishes is not waited for.
+        s.feed(b"\x1b[?2026h");
+        std::thread::sleep(std::time::Duration::from_millis(170));
+        assert!(!s.is_frame_incomplete());
+    }
+
+    #[test]
+    fn titles_and_bells_are_reported_once() {
+        let mut s = make_session();
+        let ev = s.feed(b"\x07\x1b]0;vim\x07\x1b[22;0t\x1b]2;other\x07\x1b[23;0t");
+        let titles: Vec<_> = ev.iter().filter_map(|e| match e {
+            VtEvent::TitleChanged(t) => t.as_deref(),
+            _ => None,
+        }).collect();
+        assert_eq!(titles, ["vim", "other", "vim"]);
+        assert_eq!(ev.iter().filter(|e| **e == VtEvent::Bell).count(), 1);
+    }
+
+    #[test]
+    fn notifications() {
+        let note = |bytes: &[u8]| make_session().feed(bytes).into_iter().find_map(|e| match e {
+            VtEvent::Notification { title, body } => Some((title.unwrap_or_default(), body)),
+            _ => None,
+        });
+        let is = |t: &str, b: &str| Some((t.to_string(), b.to_string()));
+        assert_eq!(note(b"\x1b]9;Build done\x07"), is("", "Build done"));
+        assert_eq!(note(b"\x1b]777;notify;Claude;Needs you\x1b\\"), is("Claude", "Needs you"));
+        assert_eq!(note(b"\x1b]99;i=1;Hello\x1b\\"), is("", "Hello"));
+        assert_eq!(note(b"\x1b]9;4;1;50\x07"), None);
+        assert_eq!(note(b"\x1b]9;9;C:/x\x07"), None);
+    }
+
+    /// The text each prompt mark points at.
+    fn marked(s: &TerminalSession) -> Vec<String> {
+        use alacritty_terminal::index::{Column, Line};
+        let grid = s.debug_grid();
+        s.active_prompt_lines()
+            .iter()
+            .map(|(l, _)| (0..s.cols()).map(|c| grid[Line(*l)][Column(c)].c).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn prompt_marks_stay_put_when_the_scrollback_is_full() {
+        let mut s = TerminalSession::new(20, 5, 50, SecurityConfig::default(), PasteConfig::default());
+        for i in 0..200 {
+            s.feed(format!("\x1b]133;A\x07p{i}$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07out\r\nmore\r\n\x1b]133;D;0\x07").as_bytes());
+        }
+        let got = marked(&s);
+        let want: Vec<String> = (200 - got.len()..200).map(|i| format!("p{i}$ cmd")).collect();
+        assert_eq!(got, want);
+        assert!(got.len() >= 17, "{}", got.len());
+        // Far more output than the scrollback holds, in one go.
+        let flood: String = (0..5000).map(|i| format!("l{i}\n\r")).collect();
+        s.feed(b"\x1b]133;A\x07last$ \x1b]133;B\x07");
+        s.feed(flood.as_bytes());
+        assert_eq!(marked(&s), Vec::<String>::new());
+        s.feed(b"\x1b]133;A\x07next$ \x1b]133;B\x07typed");
+        s.feed(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        assert_eq!(marked(&s), ["next$ typed"]);
+    }
+
+    #[test]
+    fn prompt_marks_follow_a_change_of_width() {
+        let mut s = sized_session(40, 6);
+        for i in 0..12 {
+            s.feed(format!("\x1b]133;A\x07p{i}$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07{}\r\n\x1b]133;D;0\x07", "x".repeat(70)).as_bytes());
+        }
+        s.feed(b"\x1b]133;A;redraw=0\x07now$ \x1b]133;B\x07typed text");
+        let want: Vec<String> = (0..12).map(|i| format!("p{i}$ cmd")).chain(["now$ typed text".into()]).collect();
+        for (cols, rows) in [(20, 6), (33, 9), (100, 4), (40, 6), (16, 30), (40, 6)] {
+            s.resize(cols, rows);
+            assert_eq!(marked(&s), want, "{cols}x{rows}");
+            assert_eq!(s.current_prompt_input().unwrap().2, "typed text", "{cols}x{rows}");
+        }
+        // The same when the window changes while an app covers the screen.
+        s.feed(b"\r\n\x1b]133;C\x07\x1b[?1049h\x1b[Happ");
+        s.resize(23, 8);
+        s.feed(b"more\x1b[?1049l\x1b]133;D;0\x07");
+        assert_eq!(marked(&s)[..12], want[..12]);
+        let (text, _) = s.output_text_at(0).unwrap();
+        assert!(text.contains(&"x".repeat(70)), "{text}");
+    }
+
+    #[test]
+    fn clearing_the_screen_forgets_its_prompts() {
+        let mut s = sized_session(20, 5);
+        for i in 0..6 {
+            shell_command(&mut s, &format!("c{i}"), "out\r\n");
+        }
+        s.feed(b"\x1b[H\x1b[2J\x1b[3J\x1b]133;A\x07$ ");
+        assert_eq!(marked(&s), ["$"]);
+        // Ctrl+L: the shell clears the screen and draws its prompt again.
+        shell_command(&mut s, "x", "out\r\n");
+        s.feed(b"\x1b]133;A\x07$ \x1b[H\x1b[J\x1b]133;A\x07$ ");
+        assert_eq!(marked(&s), ["$"]);
+    }
+
+    #[test]
+    fn a_killed_app_leaves_no_modes_behind() {
+        let mut s = make_session();
+        s.feed(b"\x1b]133;C\x07\x1b[?1000;1002;1003;1006;1004h\x1b[>5u\x1b[>1u\x1b[>4;2m\x1b[?25l\x1b[?2026h\x1b[?2004h");
+        assert_eq!(s.mouse_mode(), MouseMode::Motion);
+        assert!(s.focus_report(true).is_some());
+        s.feed(b"\x1b]133;D;137\x07");
+        assert_eq!(s.mouse_mode(), MouseMode::Off);
+        assert_eq!(s.focus_report(true), None);
+        assert!(!s.is_frame_incomplete());
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert_eq!(s.encode_key(TermKey::Char('c'), ctrl).unwrap(), b"\x03");
+        assert!(s.snapshot(&ThemePalette::dark(&AppearanceConfig::default()), None, None).cursor.visible);
+        assert!(s.bracketed_paste_enabled(), "the shell's own");
+    }
+
+    #[test]
+    fn stacking_keyboard_modes_forever_is_harmless() {
+        let mut s = make_session();
+        s.feed(&b"\x1b[>1u".repeat(10_000));
+        s.feed(&b"\x1b[<u".repeat(10_000));
+        assert_eq!(replies(&mut s, b"\x1b[>3u\x1b[?u"), "^[?3u");
+    }
+
+    #[test]
+    fn continuation_prompts_are_not_part_of_the_command() {
+        let mut s = sized_session(30, 8);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07for i in 1 2; do\r\n");
+        for line in ["echo $i", "done"] {
+            s.feed(format!("\x1b]133;A;k=s\x07> \x1b]133;B;k=s\x07{line}").as_bytes());
+            if line != "done" {
+                s.feed(b"\r\n");
+            }
+        }
+        assert_eq!(s.current_prompt_input().unwrap().2, "for i in 1 2; do\necho $i\ndone");
+        s.feed(b"\r\n\x1b]133;C\x07");
+        assert_eq!(s.take_last_executed_command().unwrap(), "for i in 1 2; do\necho $i\ndone");
+        assert_eq!(s.active_prompt_lines().len(), 1);
+    }
+
+    #[test]
+    fn the_shell_can_spell_the_command_itself() {
+        let mut s = make_session();
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07    x\r\n\x1b]133;C;cmdline_url=if%20true%0A%20%20echo%20%25%0Aend\x07");
+        assert_eq!(s.take_last_executed_command().unwrap(), "if true\n  echo %\nend");
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07 x\r\n\x1b]133;C;cmdline_url=%20secret\x07");
+        assert_eq!(s.take_last_executed_command(), None);
+    }
+
+    #[test]
+    fn the_shell_reports_its_directory_under_this_hosts_name() {
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        let cwd = |host: &str| {
+            let ev = make_session().feed(format!("\x1b]7;file://{host}/a%20b/%C3%A9\x07").as_bytes());
+            ev.into_iter().find_map(|e| if let VtEvent::CwdChanged(p) = e { Some(p) } else { None })
+        };
+        for local in [host.trim(), "localhost", ""] {
+            assert_eq!(cwd(local), Some(PathBuf::from("/a b/\u{e9}")), "{local:?}");
+        }
+        assert_eq!(cwd("some-server"), None);
+    }
+
+    #[test]
+    fn strings_cut_short_do_not_swallow_the_output_after_them() {
+        for start in ["\x1bPq#0", "\x1b_Gf=32;AAAA", "\x1b]0;title", "\x1b^note", "\x1bXnote"] {
+            let mut s = make_session();
+            s.feed(format!("{start}\x1b[1mhello").as_bytes());
+            assert_eq!(screen(&s)[0], "hello", "{start:?}");
+        }
+    }
+
+    #[test]
+    fn soft_reset_keeps_the_cursor_and_the_text() {
+        let mut s = sized_session(20, 5);
+        s.feed(b"ab\x1b[2;4r\x1b[?25l\x1b[?1h\x1b[31;1m\x1b[2;3H\x1b[!px");
+        assert_eq!(screen(&s)[..2], ["ab", "  x"]);
+        assert_eq!(s.encode_key(TermKey::Up, Modifiers::default()).unwrap(), b"\x1b[A");
+        assert!(s.snapshot(&ThemePalette::dark(&AppearanceConfig::default()), None, None).cursor.visible);
+    }
+
+    #[test]
+    fn pictures_reply_move_the_cursor_and_leave_with_their_app() {
+        let mut s = sized_session(40, 10);
+        s.set_cell_size(10, 20);
+        let px = |w: usize, h: usize| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![9u8; w * h * 4]);
+        assert_eq!(replies(&mut s, format!("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=32;{}\x1b\\\x1b[c", px(1, 1)).as_bytes()), "^_Gi=31;OK^\\^[?6c");
+        assert_eq!(s.images.image_count(), 0, "a question places nothing");
+        assert_eq!(replies(&mut s, b"\x1b_Gi=31,s=1,v=1,a=q,t=f;L3RtcC94\x1b\\"), "^_Gi=31;EINVAL:only direct transmission is supported^\\");
+        s.feed(format!("\x1b_Ga=T,f=32,s=30,v=40;{}\x1b\\after", px(30, 40)).as_bytes());
+        assert_eq!(screen(&s)[1], "   after");
+        s.feed(format!("\x1b[?1049h\x1b_Ga=T,f=32,s=30,v=40;{}\x1b\\", px(30, 40)).as_bytes());
+        let theme = ThemePalette::dark(&AppearanceConfig::default());
+        assert_eq!(s.snapshot(&theme, None, None).images.len(), 1);
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.snapshot(&theme, None, None).images.len(), 1);
+        assert_eq!(s.images.placement_count(), 1);
+    }
+
+    #[test]
+    fn a_shell_redrawing_its_prompt_after_a_resize_keeps_the_output_above() {
+        for (mark, cols) in [("A", 40), ("A", 13), ("A;redraw=last", 40), ("A;redraw=last", 13)] {
+            let mut s = TerminalSession::new(20, 10, 100, SecurityConfig::default(), PasteConfig::default());
+            s.feed(format!("one\r\ntwo\r\n\x1b]133;{mark}\x07$ \x1b]133;B\x07").as_bytes());
+            let typed = "echo ".to_string() + &"long ".repeat(9);
+            s.feed(typed.as_bytes());
+            s.resize(cols, 10);
+            // 52 characters took three rows of 20: the shell goes up two and starts over.
+            s.feed(format!("\r\x1b[2A\x1b[J$ {typed}").as_bytes());
+            s.select_all();
+            let text = s.selected_text().unwrap();
+            assert_eq!(text.trim_end(), format!("one\ntwo\n$ {}", typed.trim_end()), "{mark} {cols}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_nobody_will_redraw_is_left_alone() {
+        let mut s = TerminalSession::new(20, 10, 100, SecurityConfig::default(), PasteConfig::default());
+        s.feed(b"\x1b]133;A;redraw=0\x07$ \x1b]133;B\x07some command");
+        s.resize(30, 10);
+        s.select_all();
+        assert_eq!(s.selected_text().unwrap().trim_end(), "$ some command");
+        // A change of height moves nothing about: no need to touch the prompt.
+        s.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls");
+        s.resize(30, 12);
+        s.select_all();
+        assert!(s.selected_text().unwrap().trim_end().ends_with("$ ls"));
+    }
+
+    fn snap(s: &TerminalSession, dark: bool) -> RenderSnapshot {
+        let look = AppearanceConfig::default();
+        s.snapshot(&if dark { ThemePalette::dark(&look) } else { ThemePalette::light(&look) }, None, None)
+    }
+
+    #[test]
+    fn palette_text_stays_readable_on_every_palette_background() {
+        let lum = |c: [u8; 3]| {
+            let l = c.map(|v| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            });
+            0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2] + 0.05
+        };
+        for dark in [true, false] {
+            for (fg, bg) in (0..16).flat_map(|f| (0..16).map(move |b| (f, b))).filter(|(f, b)| f != b) {
+                let mut s = narrow_session(4, 2, "");
+                s.feed(format!("\x1b[38;5;{fg};48;5;{bg}mX\u{2588}").as_bytes());
+                let snap = snap(&s, dark);
+                let (x, block) = (&snap.cells[0], &snap.cells[1]);
+                let ratio = lum(x.fg).max(lum(x.bg)) / lum(x.fg).min(lum(x.bg));
+                assert!(ratio >= 2.95 || x.fg == x.bg, "{fg} on {bg}, dark {dark}: {ratio}");
+                // Shapes keep the colour the app chose.
+                let mut plain = narrow_session(4, 2, "");
+                plain.feed(format!("\x1b[38;5;{fg}m\u{2588}").as_bytes());
+                assert_eq!(block.fg, self::snap(&plain, dark).cells[0].fg, "{fg} on {bg}");
+            }
+        }
+    }
+
+    #[test]
+    fn pale_text_is_readable_on_the_light_background() {
+        let mut s = narrow_session(4, 2, "\x1b[38;5;252mX\x1b[38;5;240mX\x1b[38;2;208;208;208mX\u{2502}");
+        let fg = |s: &mut TerminalSession, dark| [0, 1, 2].map(|i| snap(s, dark).cells[i].fg);
+        assert_eq!(fg(&mut s, true), [[208; 3], [88; 3], [208; 3]]);
+        let [pale, grey, exact] = fg(&mut s, false);
+        assert!(pale[0] < 160, "{pale:?}");
+        assert_eq!((grey, exact), ([88; 3], [208; 3]));
+    }
+
+    #[test]
+    fn exact_colours_are_not_touched() {
+        let s = narrow_session(4, 2, "\x1b[38;2;30;30;30;48;2;40;40;40mX");
+        assert_eq!((snap(&s, true).cells[0].fg, snap(&s, true).cells[0].bg), ([30; 3], [40; 3]));
+    }
+
+    #[test]
+    fn tabs_draw_nothing() {
+        let s = narrow_session(20, 2, "a\tb");
+        let text: String = snap(&s, true).cells[..9].iter().map(|c| c.c).collect();
+        assert_eq!(text, "a       b");
+    }
+
+    #[test]
+    fn copied_text_has_a_tab_or_its_blanks_but_not_both() {
+        let mut s = narrow_session(40, 3, "a\tb\r\n\tx  y\tz\r\n1234567\t8");
+        let text = "a\tb\n\tx  y\tz\n1234567\t8";
+        assert_eq!(s.copy_all_scrollback(), text);
+        s.select_all();
+        assert_eq!(s.selected_text().unwrap().trim_end(), text);
+    }
+
+    #[test]
+    fn underlines_keep_their_style_and_colour() {
+        let s = narrow_session(10, 2, "\x1b[4:3;58:2::255:0:0ma\x1b[4:1;59mb\x1b[4:0mc");
+        let snap = snap(&s, true);
+        let style = |i: usize| snap.cells[i].flags.underline_style();
+        assert_eq!([style(0), style(1), style(2)], [Some(UnderlineStyle::Curly), Some(UnderlineStyle::Single), None]);
+        assert_eq!([snap.underline_color(0), snap.underline_color(1)], [Some([255, 0, 0]), None]);
+    }
+
+    #[test]
+    fn the_margin_takes_the_colour_of_a_full_screen_app_only() {
+        let mut s = narrow_session(10, 5, "");
+        s.feed(b"\x1b[48;2;1;2;3m\x1b[2J");
+        assert_eq!(snap(&s, true).edge_bg, None);
+        s.feed(b"\x1b[?1049h\x1b[2J");
+        assert_eq!(snap(&s, true).edge_bg, Some([1, 2, 3]));
+        // A title bar of another colour across the top: no single colour fits.
+        s.feed(b"\x1b[H\x1b[48;2;200;200;200m\x1b[K");
+        assert_eq!(snap(&s, true).edge_bg, None);
+    }
+
+    #[test]
+    fn the_shell_gets_its_cursor_back_after_an_app() {
+        let mut s = narrow_session(20, 5, "");
+        s.set_default_cursor(CursorShape::Beam, false);
+        let shape = |s: &TerminalSession| snap(s, true).cursor.shape;
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07vim\r\n\x1b]133;C\x07\x1b[2 q");
+        assert_eq!(shape(&s), CursorShape::Block);
+        s.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(shape(&s), CursorShape::Beam);
+    }
+
+    #[test]
+    fn a_paste_preview_is_short_and_shows_control_characters() {
+        let s = narrow_session(20, 5, "");
+        let report = s.inspect_paste(&format!("a\x1b[31m\n{}", "x".repeat(5000)));
+        assert_eq!(report.preview_lines[0], "a\u{241B}[31m");
+        assert_eq!(report.preview_lines[1].chars().count(), 161);
     }
 }

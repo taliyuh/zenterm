@@ -19,6 +19,8 @@ mod imp {
     pub struct TermArea {
         /// Frames the renderer may still hold.
         frames: RefCell<Vec<glib::WeakRef<gdk::DmabufTexture>>>,
+        /// Told once, how large the area is.
+        pub(super) on_sized: RefCell<Option<Box<dyn FnOnce(i32, i32)>>>,
     }
 
     #[glib::object_subclass]
@@ -31,6 +33,15 @@ mod imp {
     impl ObjectImpl for TermArea {}
 
     impl WidgetImpl for TermArea {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            if width > 0 && height > 0 {
+                if let Some(f) = self.on_sized.take() {
+                    f(width, height);
+                }
+            }
+        }
+
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let own = gtk4::Snapshot::new();
             self.parent_snapshot(&own);
@@ -87,5 +98,13 @@ glib::wrapper! {
 impl Default for TermArea {
     fn default() -> Self {
         glib::Object::new()
+    }
+}
+
+impl TermArea {
+    /// Calls `f` with the area's first size, as soon as the layout is known.
+    /// `GLArea::resize` comes later: after the graphics are set up.
+    pub fn connect_first_size(&self, f: impl FnOnce(i32, i32) + 'static) {
+        self.imp().on_sized.replace(Some(Box::new(f)));
     }
 }

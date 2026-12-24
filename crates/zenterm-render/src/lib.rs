@@ -1,5 +1,6 @@
 pub mod atlas;
 pub mod box_drawing;
+mod cairo_glyph;
 pub mod font;
 pub mod gl_renderer;
 
@@ -63,6 +64,24 @@ mod tests {
         engine.shape_label_into("a\u{4F60}b c", 0, 5, false, &mut glyphs);
         let col_of = |i: usize| glyphs.iter().find(|g| g.cell_idx == i).map(|g| g.col);
         assert_eq!((col_of(0), col_of(2), col_of(4)), (Some(5), Some(8), Some(10)));
+    }
+
+    #[test]
+    fn a_one_cell_emoji_uses_the_blank_after_it() {
+        let mut engine = FontEngine::new(FontConfig::default(), 1.0, false);
+        let cell = engine.metrics().cell_width as u32;
+        let theme = ThemePalette::light(&AppearanceConfig::default());
+        let mut width = |text: &str| {
+            let mut sess = TerminalSession::new(20, 2, 10, SecurityConfig::default(), PasteConfig::default());
+            sess.feed(text.as_bytes());
+            let glyphs = engine.shape_and_prepare_row(&sess.snapshot(&theme, None, None), 0);
+            glyphs.iter().find(|g| g.col == 0 && g.entry.is_color).map(|g| g.entry.width as u32)
+        };
+        let Some(alone) = width("\u{2709}\u{FE0F} mail") else {
+            return; // no emoji font here
+        };
+        assert!(alone > cell, "{alone} in cells of {cell}");
+        assert!(width("\u{2709}\u{FE0F}mail").unwrap() <= cell);
     }
 
     #[test]

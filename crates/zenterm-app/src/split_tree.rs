@@ -836,6 +836,10 @@ impl ZenSplitTree {
         guard.tree.as_ref()?.find_pane(guard.active_id)
     }
 
+    pub fn find_pane(&self, leaf_id: u64) -> Option<ZenPane> {
+        self.inner.borrow().tree.as_ref().and_then(|t| t.find_pane(leaf_id))
+    }
+
     pub fn all_panes(&self) -> Vec<ZenPane> {
         let mut out = Vec::new();
         if let Some(tree) = &self.inner.borrow().tree {
@@ -1311,12 +1315,7 @@ impl ZenSplitTree {
         new_pane.grab_terminal_focus();
     }
 
-    /// Closes the active pane. Returns `true` if the last pane in this tab closed.
-    pub fn close_active(&self) -> bool {
-        let id = self.inner.borrow().active_id;
-        self.close_leaf_id(id)
-    }
-
+    /// Closes a pane. Returns `true` if the last pane in this tab closed.
     pub fn close_pane(&self, pane: &ZenPane) -> bool {
         let ptr = pane.root.as_ptr() as usize;
         let id_opt = self

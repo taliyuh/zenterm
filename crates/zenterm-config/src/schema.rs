@@ -163,6 +163,8 @@ pub struct TabsConfig {
     pub done_after_s: u64,
     pub quiet_after_min: u64,
     pub restore_session: bool,
+    /// Ask before closing something in which a program still runs.
+    pub confirm_close: bool,
 }
 
 impl Default for TabsConfig {
@@ -175,6 +177,7 @@ impl Default for TabsConfig {
             done_after_s: 10,
             quiet_after_min: 5,
             restore_session: false,
+            confirm_close: true,
         }
     }
 }
@@ -312,58 +315,9 @@ impl Default for SecurityConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Changes to the built-in shortcuts: "Ctrl+Shift+T" = "new_tab", or = "none" to free the keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindingsConfig {
     pub bindings: BTreeMap<String, String>,
-}
-
-impl Default for KeybindingsConfig {
-    fn default() -> Self {
-        let mut bindings = BTreeMap::new();
-        let defaults = [
-            ("Ctrl+Shift+T", "new_tab"),
-            ("Ctrl+Shift+N", "new_window"),
-            ("Ctrl+Shift+W", "close_pane_or_tab"),
-            ("Ctrl+Shift+C", "copy"),
-            ("Ctrl+Shift+V", "paste"),
-            ("Ctrl+Shift+A", "copy_all_scrollback"),
-            ("Ctrl+Shift+Y", "copy_last_output"),
-            ("Ctrl+Shift+E", "split_horizontal"),
-            ("Ctrl+Shift+O", "split_vertical"),
-            ("Ctrl+Shift+Z", "toggle_zoom"),
-            ("Ctrl+Shift+D", "container_picker"),
-            ("Ctrl+Shift+P", "command_palette"),
-            ("Ctrl+Shift+F", "find"),
-            ("Ctrl+Shift+Space", "quick_select"),
-            ("Ctrl+Shift+Up", "scroll_to_prev_prompt"),
-            ("Ctrl+Shift+Down", "scroll_to_next_prompt"),
-            ("Ctrl+PageUp", "prev_tab"),
-            ("Ctrl+PageDown", "next_tab"),
-            ("Alt+Left", "focus_pane_left"),
-            ("Alt+Right", "focus_pane_right"),
-            ("Alt+Up", "focus_pane_up"),
-            ("Alt+Down", "focus_pane_down"),
-            ("Ctrl+Alt+Left", "resize_pane_left"),
-            ("Ctrl+Alt+Right", "resize_pane_right"),
-            ("Ctrl+Alt+Up", "resize_pane_up"),
-            ("Ctrl+Alt+Down", "resize_pane_down"),
-            ("Ctrl+1", "activate_tab_1"),
-            ("Ctrl+2", "activate_tab_2"),
-            ("Ctrl+3", "activate_tab_3"),
-            ("Ctrl+4", "activate_tab_4"),
-            ("Ctrl+5", "activate_tab_5"),
-            ("Ctrl+6", "activate_tab_6"),
-            ("Ctrl+7", "activate_tab_7"),
-            ("Ctrl+8", "activate_tab_8"),
-            ("Ctrl+9", "activate_tab_9"),
-            ("Ctrl+Equal", "increase_font_size"),
-            ("Ctrl+Minus", "decrease_font_size"),
-            ("Ctrl+0", "reset_font_size"),
-        ];
-        for (k, v) in defaults {
-            bindings.insert(k.to_string(), v.to_string());
-        }
-        Self { bindings }
-    }
 }

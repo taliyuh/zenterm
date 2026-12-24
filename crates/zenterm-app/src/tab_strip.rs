@@ -1,4 +1,5 @@
 use crate::drag::{self, DragPayload};
+use crate::program_icon::{self, ProgramIcon};
 use crate::pane::TabMeta;
 use crate::safe_triangle::HoverCards;
 use crate::split_tree::{LayoutRect, ZenSplitTree};
@@ -67,7 +68,7 @@ impl Default for TabVisualState {
 struct TabPillWidgets {
     page: adw::TabPage,
     button: gtk4::Box,
-    icon_lbl: gtk4::Label,
+    icon: ProgramIcon,
     #[allow(dead_code)]
     title_stack: gtk4::Stack,
     title_lbl: gtk4::Label,
@@ -99,7 +100,7 @@ impl TabPillWidgets {
         is_selected: bool,
     ) {
         let meta = &vis.meta;
-        self.icon_lbl.set_text(&meta.icon);
+        self.icon.set(&meta.icon);
         let display_title = disambiguated_title.unwrap_or(&meta.title);
         self.title_lbl.set_text(display_title);
 
@@ -153,7 +154,9 @@ impl TabPillWidgets {
         self.layout_glyph.queue_draw();
         self.status_glyph.queue_draw();
 
-        if is_selected || *self.hovered.borrow() {
+        // Progress is worth seeing on the tab in front too; its close button shows on hover.
+        let in_progress = meta.progress.is_some_and(|p| p != zenterm_vt::ProgressState::Hidden);
+        if *self.hovered.borrow() || (is_selected && !in_progress) {
             self.status_stack.set_visible_child_name("close");
         } else {
             self.status_stack.set_visible_child_name("status");
@@ -240,13 +243,12 @@ impl TabPillWidgets {
                 if ps.active {
                     row.add_css_class("active");
                 }
-                let icon_l = gtk4::Label::new(Some(&ps.icon));
-                icon_l.set_width_request(16);
+                let icon = ProgramIcon::new(&ps.icon);
                 let title_l = gtk4::Label::new(Some(&ps.title));
                 title_l.set_hexpand(true);
                 title_l.set_xalign(0.0);
                 title_l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                row.append(&icon_l);
+                row.append(icon.widget());
                 row.append(&title_l);
 
                 let click_row = gtk4::GestureClick::new();
@@ -1118,10 +1120,8 @@ impl ZenTabStrip {
         button.add_css_class("zen-tab");
         button.set_valign(gtk4::Align::Center);
 
-        let icon_lbl = gtk4::Label::new(Some("\u{f489}"));
-        icon_lbl.add_css_class("zen-tab-icon");
-        icon_lbl.set_width_request(16);
-        icon_lbl.set_valign(gtk4::Align::Center);
+        let icon = ProgramIcon::new(program_icon::TERMINAL);
+        icon.widget().add_css_class("zen-tab-icon");
 
         let title_stack = gtk4::Stack::new();
         title_stack.set_hexpand(true);
@@ -1336,7 +1336,7 @@ impl ZenTabStrip {
         status_stack.add_named(&close_btn, Some("close"));
         status_stack.set_visible_child_name("status");
 
-        button.append(&icon_lbl);
+        button.append(icon.widget());
         button.append(&title_stack);
         button.append(&branch_lbl);
         button.append(&chip_box);
@@ -1713,7 +1713,7 @@ impl ZenTabStrip {
         let pill = TabPillWidgets {
             page: page.clone(),
             button,
-            icon_lbl,
+            icon,
             title_stack,
             title_lbl,
             rename_entry,

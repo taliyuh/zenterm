@@ -134,7 +134,7 @@ pub struct PaletteItem {
     pub prefix: char,
     pub label: String,
     pub secondary: String,
-    pub shortcut: &'static str,
+    pub shortcut: String,
     pub action: Rc<dyn Fn()>,
 }
 
@@ -425,7 +425,7 @@ impl CommandPalette {
             }
 
             if !item.shortcut.is_empty() {
-                let cap = gtk4::Label::new(Some(item.shortcut));
+                let cap = gtk4::Label::new(Some(&item.shortcut));
                 cap.add_css_class("zen-keycap");
                 cap.set_valign(gtk4::Align::Center);
                 row.append(&cap);
@@ -503,7 +503,7 @@ impl DockerPicker {
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.add_css_class("zen-palette-input-row");
 
-        let icon = gtk4::Label::new(Some("\u{f0868}"));
+        let icon = crate::program_icon::ProgramIcon::new(crate::program_icon::CONTAINER);
         let entry = gtk4::Entry::new();
         entry.add_css_class("zen-palette-input");
         entry.set_has_frame(false);
@@ -523,7 +523,7 @@ impl DockerPicker {
         pill_podman.add_css_class("zen-picker-pill");
         pill_podman.add_css_class("flat");
 
-        header.append(&icon);
+        header.append(icon.widget());
         header.append(&entry);
         header.append(&pill_all);
         header.append(&pill_docker);
@@ -1282,7 +1282,8 @@ impl PasteGuardSheet {
         preview_box.add_css_class("zen-paste-preview");
         let preview_lbl = gtk4::Label::new(None);
         preview_lbl.set_xalign(0.0);
-        preview_lbl.set_wrap(true);
+        preview_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        preview_lbl.set_max_width_chars(72);
         let more_lbl = gtk4::Label::new(None);
         more_lbl.add_css_class("zen-palette-sub");
         more_lbl.set_xalign(0.0);
@@ -1357,8 +1358,11 @@ impl PasteGuardSheet {
         *self.raw_text.borrow_mut() = text;
 
         self.title_lbl.set_text(&format!(
-            "Paste {} lines ({} bytes) into {}?",
-            report.line_count, report.byte_len, target_name
+            "Paste {} {} ({}) into {}?",
+            report.line_count,
+            if report.line_count == 1 { "line" } else { "lines" },
+            glib::format_size(report.byte_len as u64),
+            target_name
         ));
 
         let unbracketed = report
