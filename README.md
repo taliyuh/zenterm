@@ -16,9 +16,9 @@ Everything works right after the install. No plugins, no config file.
 
 [**Install**](#install) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [Settings](#settings) · [Limits](#limits)
 
-<a href="docs/media/zenterm.mp4"><img src="docs/media/hero.webp" width="100%" alt="zenterm completing a command, searching the history, moving a pane, copying a link with one letter, entering a container, and switching to the light theme"></a>
+<a href="https://cdn.jsdelivr.net/gh/taliyuh/zenterm@main/docs/media/zenterm.mp4"><img src="docs/media/hero.webp" width="100%" alt="zenterm completing a command, searching the history, moving a pane, copying a link with one letter, entering a container, and switching to the light theme"></a>
 
-[▶ **Watch the whole film**](docs/media/zenterm.mp4) (99 seconds, with sound)
+[▶ **Watch the whole film**](https://cdn.jsdelivr.net/gh/taliyuh/zenterm@main/docs/media/zenterm.mp4) (99 seconds, with sound)
 
 <img src="docs/media/numbers.svg" width="100%" alt="0 network requests: nothing leaves your computer. 0.03 ms to suggest one of 10,000 commands. 1.7 seconds to print 150 MB of text. 6.5 MB for the whole program.">
 
