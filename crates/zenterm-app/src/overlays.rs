@@ -1429,7 +1429,7 @@ impl PasteGuardSheet {
         );
 
         if report.dangerous {
-            self.paste_sanitized_btn.set_label("Paste Sanitized");
+            self.paste_sanitized_btn.set_label("Paste Sanitised");
             self.paste_raw_btn.set_visible(true);
         } else {
             self.paste_sanitized_btn.set_label("Paste");

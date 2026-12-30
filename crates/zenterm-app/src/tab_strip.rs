@@ -1481,7 +1481,7 @@ impl ZenTabStrip {
                 strip.clear_multi_selection();
                 tv_clone.set_selected_page(&page_clone);
                 if n_press == 2 {
-                    // Otherwise the title bar maximizes the window as well.
+                    // Otherwise the title bar maximises the window as well.
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                     if let (Some(st), Some(en), Some(lb)) =
                         (stack_weak.upgrade(), entry_weak.upgrade(), lbl_weak.upgrade())
@@ -1580,7 +1580,7 @@ impl ZenTabStrip {
                     let sec_split = gtk4::gio::Menu::new();
                     sec_split.append(Some("Unsplit into Separate Tabs"), Some("win.unsplit-tab"));
                     sec_split.append(Some("Cycle Split Layout"), Some("win.cycle-layout"));
-                    sec_split.append(Some("Equalize Splits"), Some("win.equalize-splits"));
+                    sec_split.append(Some("Equalise Splits"), Some("win.equalize-splits"));
                     sec_split.append(Some("Broadcast Input to Tab"), Some("win.toggle-broadcast"));
                     menu.append_section(None, &sec_split);
                 }

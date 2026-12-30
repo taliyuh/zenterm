@@ -987,7 +987,7 @@ impl ZenWindow {
             ("Unsplit Tab into Separate Tabs", "win.unsplit-tab", ""),
             ("Cycle Split Layout", "win.cycle-layout", "Ctrl+Shift+L"),
             ("Rotate Active Split", "win.rotate-split", "Ctrl+Shift+K"),
-            ("Equalize Split Ratios", "win.equalize-splits", "Ctrl+Shift+="),
+            ("Equalise Split Ratios", "win.equalize-splits", "Ctrl+Shift+="),
             ("Toggle Broadcast Input to Tab", "win.toggle-broadcast", "Ctrl+Shift+I"),
             ("Toggle Pane Zoom", "win.toggle-zoom", "Ctrl+Shift+Z"),
             ("Search Command History", "win.history-search", "Ctrl+R"),
@@ -1916,7 +1916,7 @@ impl ZenWindow {
             Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     tree.equalize_ratios();
-                    zw.show_hud("Equalized splits".to_string());
+                    zw.show_hud("Equalised splits".to_string());
                 }
             }),
         );

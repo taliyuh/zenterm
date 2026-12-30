@@ -18,7 +18,7 @@ const EDGE_THRESHOLD: f64 = 0.28;
 const HYSTERESIS: f64 = 6.0;
 
 /// What a zenterm drag carries: the id of a payload in this thread's
-/// registry. The type has no serializer, so no other process can read it.
+/// registry. The type has no serialiser, so no other process can read it.
 /// Other apps see nothing to accept, which keeps the drag from being
 /// dropped into them as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, glib::Boxed)]

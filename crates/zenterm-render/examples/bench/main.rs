@@ -266,7 +266,7 @@ fn main() {
     report("frame: idle redraw (blink)", v, "ms/frame");
     dump_frame(gl, "idle");
 
-    // 3. Tailing output: one new colored line per frame.
+    // 3. Tailing output: one new coloured line per frame.
     let mut rng2 = Rng(42);
     let v = time_frames(gl, 300, |_| unsafe {
         pane.session.feed(code_line(&mut rng2, cols as usize).as_bytes());
@@ -328,7 +328,7 @@ fn main() {
     }
     report("snapshot() alone", ms(t.elapsed()) / 300.0, "ms");
 
-    // 8. VT throughput: 64 MiB of colored log output, 32 KiB chunks.
+    // 8. VT throughput: 64 MiB of coloured log output, 32 KiB chunks.
     let mut rng4 = Rng(99);
     let mut blob = Vec::new();
     while blob.len() < 4 << 20 {
@@ -344,7 +344,7 @@ fn main() {
         }
     }
     let secs = t.elapsed().as_secs_f64();
-    report("VT throughput (feed, colored log)", total as f64 / secs / (1 << 20) as f64, "MiB/s");
+    report("VT throughput (feed, coloured log)", total as f64 / secs / (1 << 20) as f64, "MiB/s");
 
     // 9. Plain ASCII throughput (e.g. cat of a text file).
     let line = "2026-12-17T20:47:01Z INFO server: request handled path=/api/v1/items status=200 dur=3ms\r\n";

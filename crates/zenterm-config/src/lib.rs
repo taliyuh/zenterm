@@ -15,7 +15,7 @@ mod tests {
     #[test]
     fn default_config_roundtrip() {
         let cfg = Config::default();
-        let toml_str = toml::to_string_pretty(&cfg).expect("serialize default");
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialise default");
         let parsed = parse_config_str(&toml_str).expect("parse default");
         assert_eq!(cfg, parsed);
     }

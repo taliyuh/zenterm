@@ -278,7 +278,7 @@ window.zen.zen-compact {
   font-feature-settings: "tnum";
 }
 
-/* Split separators: a gap with a subtle centered hover grip */
+/* Split separators: a gap with a subtle centred hover grip */
 paned.zen-split > separator,
 paned.zen-split.horizontal > separator:dir(ltr),
 paned.zen-split.horizontal > separator:dir(rtl),

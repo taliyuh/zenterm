@@ -88,8 +88,8 @@ thread_local! {
     static SHARED_ATLAS_TEX: RefCell<HashMap<u64, SharedTexEntry>> = RefCell::new(HashMap::new());
 }
 
-/// Instanced OpenGL renderer for colored quads (backgrounds, decorations, cursor, hints)
-/// and textured quads (monochrome R8 glyphs, color RGBA8 emoji, inline images).
+/// Instanced OpenGL renderer for coloured quads (backgrounds, decorations, cursor, hints)
+/// and textured quads (monochrome R8 glyphs, colour RGBA8 emoji, inline images).
 pub struct TerminalRenderer {
     quad_program: glow::Program,
     glyph_program: glow::Program,
@@ -491,7 +491,7 @@ impl TerminalRenderer {
                 scratch.quads.append(&mut scratch.row_overlays);
             }
 
-            // 2. Shape & rasterize visible rows into atlases.
+            // 2. Shape & rasterise visible rows into atlases.
             if (row as usize) < snapshot.rows {
                 let before = scratch.glyphs.len();
                 fonts.shape_row_into(snapshot, cell_base, row_cells.len(), &mut scratch.glyphs);
@@ -1060,9 +1060,9 @@ fn push_quad_inst(verts: &mut Vec<QuadInstance>, x: f32, y: f32, w: f32, h: f32,
     });
 }
 
-/// Text color of a cell. Text in an inactive pane fades towards the window
+/// Text colour of a cell. Text in an inactive pane fades towards the window
 /// shell, as cell backgrounds do. Fading it towards the cell's own background
-/// instead would make text on a colored background disappear.
+/// instead would make text on a coloured background disappear.
 fn effective_fg(
     cell: &zenterm_vt::CellSnapshot,
     theme: &ThemePalette,

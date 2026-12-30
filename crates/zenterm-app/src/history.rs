@@ -1299,7 +1299,7 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
-    /// Loose limits, for unoptimized builds on a busy machine: they catch a
+    /// Loose limits, for unoptimised builds on a busy machine: they catch a
     /// step that grows with the square of the history.
     #[test]
     fn stays_fast_with_a_full_history() {

@@ -1218,7 +1218,7 @@ impl ZenPane {
     }
 
     /// Lines per tick to autoscroll for a selection drag at height `y`:
-    /// negative scrolls toward the bottom, 0 when away from the edges.
+    /// negative scrolls towards the bottom, 0 when away from the edges.
     fn drag_autoscroll_speed(&self, y: f64) -> i32 {
         const EDGE: f64 = 14.0;
         let h = self.gl_area.height() as f64;
@@ -2019,7 +2019,7 @@ impl ZenPane {
             pane_menu.append_section(None, &pane_out);
             let pane_layout = gtk4::gio::Menu::new();
             pane_layout.append(Some("Rotate Split"), Some("win.rotate-split"));
-            pane_layout.append(Some("Equalize Splits"), Some("win.equalize-splits"));
+            pane_layout.append(Some("Equalise Splits"), Some("win.equalize-splits"));
             pane_layout.append(Some("Unsplit All Panes"), Some("win.unsplit-tab"));
             pane_menu.append_section(None, &pane_layout);
             sec_split.append_submenu(Some("Pane"), &pane_menu);

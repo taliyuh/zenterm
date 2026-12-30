@@ -1,4 +1,4 @@
-/// Procedural geometric rasterizer for box-drawing, block elements, and Powerline glyphs.
+/// Procedural geometric rasteriser for box-drawing, block elements, and Powerline glyphs.
 /// Renders into an `R8` coverage bitmap sized `cell_w x cell_h` so lines connect seamlessly
 /// across cells even with `line_height = 1.15`.
 
