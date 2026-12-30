@@ -3,8 +3,8 @@
 # usage: ./install.sh [prefix]    default prefix: ~/.local
 set -euo pipefail
 
+PREFIX=$(realpath -m -- "${1:-$HOME/.local}")
 cd "$(dirname "${BASH_SOURCE[0]}")"
-PREFIX=${1:-$HOME/.local}
 APP=dev.zenterm.Terminal
 
 if missing=$(ldd bin/zenterm 2>&1 | grep 'not found'); then
@@ -15,6 +15,8 @@ fi
 
 install -Dm755 bin/zenterm "$PREFIX/bin/zenterm"
 install -Dm644 "share/applications/$APP.desktop" "$PREFIX/share/applications/$APP.desktop"
+# The full path, so the menu entry also works where $PREFIX/bin is not in the PATH.
+sed -i "s|^Exec=zenterm|Exec=$PREFIX/bin/zenterm|" "$PREFIX/share/applications/$APP.desktop"
 install -Dm644 "share/icons/hicolor/scalable/apps/$APP.svg" \
   "$PREFIX/share/icons/hicolor/scalable/apps/$APP.svg"
 
