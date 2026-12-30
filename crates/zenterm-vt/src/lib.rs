@@ -147,6 +147,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_enter_adds_a_line_instead_of_submitting() {
+        let mut s = make_session();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let enter = |s: &TerminalSession, mods| s.encode_key(TermKey::Enter, mods).unwrap();
+        assert_eq!(enter(&s, ctrl), b"\n");
+
+        // A shell prompt: LF would run the command, a pasted line break doesn't.
+        s.feed(b"\x1b[?2004h");
+        assert_eq!(enter(&s, ctrl), b"\x1b[200~\r\x1b[201~");
+        assert_eq!(enter(&s, Modifiers::default()), b"\r");
+        assert_eq!(enter(&s, Modifiers { alt: true, ..ctrl }), b"\x1b\r");
+
+        // A full-screen program, e.g. Claude Code or vim.
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(enter(&s, ctrl), b"\n");
+        assert_eq!(enter(&s, Modifiers::default()), b"\r");
+    }
+
+    #[test]
     fn search_and_quick_select_report_exact_columns() {
         let mut s = make_session();
         s.feed("ab error ✓ x 7f3a2c1\r\n".as_bytes());

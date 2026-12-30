@@ -1546,6 +1546,8 @@ impl TerminalSession {
             TermKey::Enter => {
                 if mods.alt {
                     b"\x1b\r".to_vec()
+                } else if mods.ctrl {
+                    self.newline_without_submit()
                 } else {
                     b"\r".to_vec()
                 }
@@ -1595,6 +1597,18 @@ impl TerminalSession {
             },
         };
         Some(seq)
+    }
+
+    /// Ctrl+Enter: a new line in what is being typed, without sending it.
+    /// Shells run the command on a bare LF too, but keep a pasted line break as
+    /// text. Full-screen programs get LF (Ctrl+J), as a paste means other things
+    /// there, e.g. in vim's normal mode.
+    fn newline_without_submit(&self) -> Vec<u8> {
+        if self.bracketed_paste_enabled() && !self.is_alt_screen() {
+            self.format_paste_for_pty("\n")
+        } else {
+            b"\n".to_vec()
+        }
     }
 
     pub fn word_at(&self, col: usize, row: usize) -> Option<(usize, usize)> {
