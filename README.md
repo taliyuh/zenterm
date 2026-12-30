@@ -9,7 +9,7 @@
 It finishes your commands, finds the ones you forgot, and keeps many shells tidy in one window.<br>
 Everything works right after the install. No plugins, no config file.
 
-[![build](https://img.shields.io/github/actions/workflow/status/taliyuh/zenterm/build.yml?branch=main&style=flat-square&label=build&labelColor=161618)](https://github.com/taliyuh/zenterm/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/taliyuh/zenterm?style=flat-square&label=release&labelColor=161618&color=0A84FF)](https://github.com/taliyuh/zenterm/releases/latest)
 [![Linux](https://img.shields.io/badge/for-Linux-0A84FF?style=flat-square&labelColor=161618)](#install)
 [![Rust and GTK 4](https://img.shields.io/badge/made%20with-Rust%20%2B%20GTK%204-0A84FF?style=flat-square&labelColor=161618)](#how-it-works)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-0A84FF?style=flat-square&labelColor=161618)](LICENSE)
