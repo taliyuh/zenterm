@@ -127,44 +127,68 @@ These are recordings of the real app. Only the files and names in them are made 
 
 ## Install
 
-You need **Ubuntu 26.04**, **Fedora 43**, Arch, or anything else with GTK 4.20 and libadwaita 1.8 or newer.
+**Ubuntu 26.04 or newer**, on a computer with an Intel or AMD processor:
 
-**1. Get what it is built with**
-
-<details open>
-<summary>Ubuntu</summary>
+1. Download [**zenterm_0.1.0_amd64.deb**](https://github.com/taliyuh/zenterm/releases/download/v0.1.0/zenterm_0.1.0_amd64.deb) (2 MB).
+2. Install it:
 
 ```bash
-sudo apt install git cargo libgtk-4-dev libadwaita-1-dev fonts-firacode
+sudo apt install ~/Downloads/zenterm_0.1.0_amd64.deb
 ```
+
+zenterm is now in your app menu.
+
+<details>
+<summary><b>Arch and other new systems</b></summary>
+<br>
+
+This works where GTK is 4.20, libadwaita 1.8 and glibc 2.43 or newer. On Arch, get the libraries and the font first:
+
+```bash
+sudo pacman -S --needed gtk4 libadwaita ttf-fira-code
+```
+
+Then download and install zenterm:
+
+```bash
+curl -L https://github.com/taliyuh/zenterm/releases/download/v0.1.0/zenterm-0.1.0-x86_64.tar.gz | tar xz && ./zenterm-0.1.0-x86_64/install.sh
+```
+
+It goes into `~/.local`, so it needs no root and changes nothing else.
 
 </details>
 
 <details>
-<summary>Fedora</summary>
+<summary><b>Fedora 43, or build it yourself</b></summary>
+<br>
+
+You need GTK 4.20 and libadwaita 1.8 or newer. First get what zenterm is built with. On Fedora:
 
 ```bash
 sudo dnf install git cargo gtk4-devel libadwaita-devel fira-code-fonts
 ```
 
-</details>
+On Ubuntu:
 
-<details>
-<summary>Arch</summary>
+```bash
+sudo apt install git cargo libgtk-4-dev libadwaita-1-dev fonts-firacode
+```
+
+On Arch:
 
 ```bash
 sudo pacman -S --needed git base-devel rust gtk4 libadwaita ttf-fira-code
 ```
 
-</details>
-
-**2. Build and install it**
+Then build and install it:
 
 ```bash
 git clone https://github.com/taliyuh/zenterm && cd zenterm && ./install.sh
 ```
 
-This takes a few minutes. After that, zenterm is in your app menu. It goes into `~/.local`, so it needs no root and changes nothing else.
+This takes a few minutes. zenterm goes into `~/.local`, so it needs no root and changes nothing else.
+
+</details>
 
 <details>
 <summary><b>Make it your default terminal</b></summary>
@@ -184,13 +208,15 @@ Delete that file to go back.
 <summary><b>Update or remove it</b></summary>
 <br>
 
-To update, run this in the `zenterm` folder:
+zenterm never checks for updates by itself. New versions are on the [releases page](https://github.com/taliyuh/zenterm/releases), and you install them the same way. If you built it yourself, run `git pull && ./install.sh` in the `zenterm` folder.
+
+To remove the `.deb`:
 
 ```bash
-git pull && ./install.sh
+sudo apt remove zenterm
 ```
 
-To remove it:
+To remove any other install:
 
 ```bash
 rm ~/.local/bin/zenterm ~/.local/share/applications/dev.zenterm.Terminal.desktop ~/.local/share/icons/hicolor/scalable/apps/dev.zenterm.Terminal.svg
