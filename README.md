@@ -12,7 +12,7 @@ Everything works right after the install. No plugins, no config file.
 [![build](https://img.shields.io/github/actions/workflow/status/taliyuh/zenterm/build.yml?branch=main&style=flat-square&label=build&labelColor=161618)](https://github.com/taliyuh/zenterm/actions/workflows/build.yml)
 [![Linux](https://img.shields.io/badge/for-Linux-0A84FF?style=flat-square&labelColor=161618)](#install)
 [![Rust and GTK 4](https://img.shields.io/badge/made%20with-Rust%20%2B%20GTK%204-0A84FF?style=flat-square&labelColor=161618)](#how-it-works)
-[![MIT license](https://img.shields.io/badge/license-MIT-0A84FF?style=flat-square&labelColor=161618)](LICENSE)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-0A84FF?style=flat-square&labelColor=161618)](LICENSE)
 
 [**Install**](#install) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [Settings](#settings) · [Limits](#limits)
 
