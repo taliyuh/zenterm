@@ -282,6 +282,6 @@ zenterm is young: this is version 0.1.
 
 Something is broken or missing? [Open an issue](https://github.com/taliyuh/zenterm/issues).
 
-## License
+## Licence
 
 [MIT](LICENSE)
