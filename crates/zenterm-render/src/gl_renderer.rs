@@ -4,7 +4,7 @@ use glow::HasContext;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use zenterm_config::{CursorStyleConfig, ThemePalette};
-use zenterm_vt::{CursorShape, QuickSelectMatch, RenderSnapshot};
+use zenterm_vt::{CursorShape, LinkHit, QuickSelectMatch, RenderSnapshot};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PaneRenderState<'a> {
@@ -15,7 +15,7 @@ pub struct PaneRenderState<'a> {
     pub inactive_dim: f32,
     pub padding_x: u16,
     pub padding_y: u16,
-    pub hovered_link: Option<&'a str>,
+    pub hovered_link: Option<&'a LinkHit>,
     pub ctrl_held: bool,
     pub quick_select: Option<(&'a [QuickSelectMatch], &'a str)>,
     pub ghost_text: Option<(usize, usize, &'a str)>,
@@ -374,6 +374,10 @@ impl TerminalRenderer {
             let y = oy as f32 + row as f32 * ch;
             let mut bg_span: Option<(u16, u16, [u8; 3])> = None;
             let mut ov_span: Option<(u16, u16, [u8; 4])> = None;
+            let hovered_cols = state
+                .hovered_link
+                .and_then(|link| link.cells.iter().find(|&&(r, ..)| r == row as usize))
+                .map(|&(_, first, last)| first..=last);
 
             for (offset, cell) in row_cells.iter().enumerate() {
                 let cell_idx = cell_base + offset;
@@ -440,10 +444,11 @@ impl TerminalRenderer {
                     });
                 }
 
-                let is_hovered_link = cell.has_hyperlink()
-                    && state
-                        .hovered_link
-                        .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h));
+                let is_hovered_link = hovered_cols.as_ref().is_some_and(|cols| cols.contains(&(col as usize)))
+                    || cell.has_hyperlink()
+                        && state
+                            .hovered_link
+                            .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h.uri.as_str()));
                 let has_underline = cell.flags.any_underline() || is_hovered_link;
                 let has_strike = cell.flags.strikeout();
 

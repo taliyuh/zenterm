@@ -1567,10 +1567,12 @@ impl UrlHoverPill {
         }
 
         if let Ok(parsed) = url::Url::parse(&uri) {
+            let slashes = if parsed.cannot_be_a_base() { "" } else { "//" };
             self.scheme_lbl
-                .set_text(&format!("{}://", parsed.scheme()));
+                .set_text(&format!("{}:{slashes}", parsed.scheme()));
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
             self.host_lbl
-                .set_text(parsed.host_str().unwrap_or(""));
+                .set_text(&format!("{}{port}", parsed.host_str().unwrap_or("")));
             let tail = format!(
                 "{}{}",
                 parsed.path(),

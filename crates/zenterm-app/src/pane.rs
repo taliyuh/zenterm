@@ -72,7 +72,7 @@ use zenterm_pty::{
 };
 use zenterm_render::{FontEngine, PaneRenderState, TerminalRenderer};
 use zenterm_vt::{
-    Modifiers, PasteSafetyReport, ProgressState, QuickSelectMatch, RenderSnapshot, SearchMatch,
+    LinkHit, Modifiers, PasteSafetyReport, ProgressState, QuickSelectMatch, RenderSnapshot, SearchMatch,
     SearchQuery, TermKey, TerminalSession, VtEvent,
 };
 
@@ -209,7 +209,9 @@ struct PaneState {
     scrollbar_hovered: bool,
     scrollbar_dragging: bool,
     scrollbar_hide_source: Option<glib::SourceId>,
-    hovered_link: Option<String>,
+    /// Where the pointer is on the terminal, while it is there.
+    pointer: Option<(f64, f64)>,
+    hovered_link: Option<LinkHit>,
     ctrl_held: bool,
     custom_title: Option<String>,
     app_title: Option<String>,
@@ -461,6 +463,7 @@ impl ZenPane {
             drag_autoscroll: None,
             context_row: None,
             scrollbar_hide_source: None,
+            pointer: None,
             hovered_link: None,
             ctrl_held: false,
             custom_title: None,
@@ -1427,6 +1430,7 @@ impl ZenPane {
 
         let state_rc = Rc::clone(&self.state);
         let scrollbar_weak = self.scrollbar.downgrade();
+        let weak = self.downgrade();
         self.gl_area.connect_render(move |area, _ctx| {
             let mut st = state_rc.borrow_mut();
             let scale = area.scale_factor().max(1) as f64;
@@ -1494,6 +1498,20 @@ impl ZenPane {
             }
             st.cached_snapshot = snap;
 
+            // The text moved or changed under a resting pointer.
+            if let (true, Some((x, y))) = (snapped, st.pointer) {
+                let link = st.link_at(area, x, y);
+                if link != st.hovered_link {
+                    st.hovered_link = link;
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.show_hovered_link();
+                        }
+                    });
+                }
+            }
+
             let hovered = st.hovered_link.clone();
             let qs_owned = st.quick_select.clone();
             let ghost_owned = st.ghost_suggestion.clone();
@@ -1505,7 +1523,7 @@ impl ZenPane {
                 inactive_dim: st.config.panes.inactive_dim,
                 padding_x: st.config.terminal.padding_x,
                 padding_y: st.config.terminal.padding_y,
-                hovered_link: hovered.as_deref(),
+                hovered_link: hovered.as_ref(),
                 ctrl_held: st.ctrl_held,
                 quick_select: qs_owned
                     .as_ref()
@@ -1842,19 +1860,6 @@ impl ZenPane {
             glib::Propagation::Proceed
         });
 
-        let state_rc = Rc::clone(&self.state);
-        let gl_weak = self.gl_area.downgrade();
-        key_ctrl.connect_key_released(move |_, keyval, _, _| {
-            if matches!(
-                keyval,
-                gtk4::gdk::Key::Control_L | gtk4::gdk::Key::Control_R
-            ) {
-                state_rc.borrow_mut().ctrl_held = false;
-                if let Some(gl) = gl_weak.upgrade() {
-                    gl.queue_render();
-                }
-            }
-        });
         self.gl_area.add_controller(key_ctrl);
 
         // Mouse click & multi-click selection + Ctrl+Click link
@@ -1984,6 +1989,16 @@ impl ZenPane {
             };
             state_rc.borrow_mut().context_row = row.filter(|_| output_here.is_some());
             let menu = gtk4::gio::Menu::new();
+            let link = state_rc.borrow().link_at(&pane_clone.gl_area, x, y);
+            if let Some(link) = link {
+                let sec_link = gtk4::gio::Menu::new();
+                for (label, action) in [("Open Link", "win.open-link"), ("Copy Link", "win.copy-link")] {
+                    let item = gtk4::gio::MenuItem::new(Some(label), None);
+                    item.set_action_and_target_value(Some(action), Some(&link.uri.to_variant()));
+                    sec_link.append_item(&item);
+                }
+                menu.append_section(None, &sec_link);
+            }
             let sec1 = gtk4::gio::Menu::new();
             sec1.append(Some("Copy"), Some("win.copy"));
             sec1.append(Some("Paste"), Some("win.paste"));
@@ -2041,55 +2056,17 @@ impl ZenPane {
 
         // Motion for cursor & link hover
         let motion = gtk4::EventControllerMotion::new();
-        let state_rc = Rc::clone(&self.state);
         let weak = self.downgrade();
-        let gl_weak = self.gl_area.downgrade();
         motion.connect_motion(move |ctrl, x, y| {
-            let Some(pane_clone) = weak.upgrade() else {
-                return;
-            };
-            let mods = ctrl.current_event_state();
-            let is_ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            let link = pane_clone
-                .pixel_to_cell(x, y)
-                .and_then(|(c, r)| state_rc.borrow().terminal.lock_ui().session.hyperlink_at(c, r));
-            let width = pane_clone.gl_area.width().max(1) as f64;
-            let rel_x = x / width;
-            let (changed, hover_cb) = {
-                let mut st = state_rc.borrow_mut();
-                let changed = st.hovered_link != link || st.ctrl_held != is_ctrl;
-                st.hovered_link = link.clone();
-                st.ctrl_held = is_ctrl;
-                (changed, st.on_hover_link.clone())
-            };
-            if let Some(gl) = gl_weak.upgrade() {
-                if link.is_some() && is_ctrl {
-                    gl.set_cursor_from_name(Some("pointer"));
-                } else {
-                    gl.set_cursor_from_name(Some("text"));
-                }
-                if changed {
-                    gl.queue_render();
-                }
-            }
-            if changed {
-                if let Some(cb) = hover_cb {
-                    cb(link.map(|u| (u, is_ctrl)), rel_x);
-                }
+            if let Some(pane) = weak.upgrade() {
+                let mods = ctrl.current_event_state();
+                pane.update_hover(Some((x, y)), mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK));
             }
         });
-        let state_rc = Rc::clone(&self.state);
+        let weak = self.downgrade();
         motion.connect_leave(move |_| {
-            let hover_cb = {
-                let mut st = state_rc.borrow_mut();
-                if st.hovered_link.take().is_some() {
-                    st.on_hover_link.clone()
-                } else {
-                    None
-                }
-            };
-            if let Some(cb) = hover_cb {
-                cb(None, 0.5);
+            if let Some(pane) = weak.upgrade() {
+                pane.update_hover(None, false);
             }
         });
         self.gl_area.add_controller(motion);
@@ -2140,32 +2117,49 @@ impl ZenPane {
     }
 
     fn pixel_to_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
-        let st = self.state.borrow();
-        let scale = self.gl_area.scale_factor().max(1) as f64;
-        let metrics = st.fonts.borrow().metrics();
-        let fb_w = (self.gl_area.width() as f64 * scale).round() as i32;
-        let fb_h = (self.gl_area.height() as f64 * scale).round() as i32;
-        let (cols, rows) = {
-            let term = st.terminal.lock_ui();
-            (term.session.cols(), term.session.rows())
+        self.state.borrow().pixel_to_cell(&self.gl_area, x, y)
+    }
+
+    /// Finds the link under the pointer again; `pointer` is `None` once it has
+    /// left the terminal.
+    fn update_hover(&self, pointer: Option<(f64, f64)>, ctrl_held: bool) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let link = pointer.and_then(|(x, y)| st.link_at(&self.gl_area, x, y));
+            let changed = st.hovered_link != link || st.ctrl_held != ctrl_held || st.pointer.is_none();
+            st.pointer = pointer;
+            st.hovered_link = link;
+            st.ctrl_held = ctrl_held;
+            changed
         };
-        let (ox, oy) = TerminalRenderer::grid_origin(
-            (fb_w, fb_h),
-            cols,
-            rows,
-            metrics,
-            st.config.terminal.padding_x,
-            st.config.terminal.padding_y,
-            scale,
-        );
-        let px = x * scale - ox as f64;
-        let py = y * scale - oy as f64;
-        let col = (px / metrics.cell_width as f64).floor().max(0.0) as usize;
-        let row = (py / metrics.cell_height as f64).floor().max(0.0) as usize;
-        Some((
-            col.min(cols.saturating_sub(1)),
-            row.min(rows.saturating_sub(1)),
-        ))
+        if changed {
+            self.show_hovered_link();
+            self.gl_area.queue_render();
+        }
+    }
+
+    /// Ctrl went down or up, which the pointer's own events don't tell while it
+    /// rests on a link.
+    pub fn set_ctrl_held(&self, held: bool) {
+        let pointer = self.state.borrow().pointer;
+        if pointer.is_some() {
+            self.update_hover(pointer, held);
+        }
+    }
+
+    /// Sets the pointer's shape and the address label for the hovered link.
+    fn show_hovered_link(&self) {
+        let (link, ctrl_held, pointer, hover_cb) = {
+            let st = self.state.borrow();
+            let uri = st.hovered_link.as_ref().map(|link| link.uri.clone());
+            (uri, st.ctrl_held, st.pointer, st.on_hover_link.clone())
+        };
+        let shape = if link.is_some() && ctrl_held { "pointer" } else { "text" };
+        self.gl_area.set_cursor_from_name(Some(shape));
+        if let Some(cb) = hover_cb {
+            let rel_x = pointer.map_or(0.5, |(x, _)| x / self.gl_area.width().max(1) as f64);
+            cb(link.map(|uri| (uri, ctrl_held)), rel_x);
+        }
     }
 
     fn wake_scrollbar(&self) {
@@ -2540,6 +2534,41 @@ fn build_tab_meta(st: &PaneState) -> TabMeta {
         last_exit_code: st.last_exit_code,
         progress: st.progress,
         has_bell: st.has_unseen_bell,
+    }
+}
+
+impl PaneState {
+    fn pixel_to_cell(&self, gl_area: &TermArea, x: f64, y: f64) -> Option<(usize, usize)> {
+        let scale = gl_area.scale_factor().max(1) as f64;
+        let metrics = self.fonts.borrow().metrics();
+        let fb_w = (gl_area.width() as f64 * scale).round() as i32;
+        let fb_h = (gl_area.height() as f64 * scale).round() as i32;
+        let (cols, rows) = {
+            let term = self.terminal.lock_ui();
+            (term.session.cols(), term.session.rows())
+        };
+        let (ox, oy) = TerminalRenderer::grid_origin(
+            (fb_w, fb_h),
+            cols,
+            rows,
+            metrics,
+            self.config.terminal.padding_x,
+            self.config.terminal.padding_y,
+            scale,
+        );
+        let px = x * scale - ox as f64;
+        let py = y * scale - oy as f64;
+        let col = (px / metrics.cell_width as f64).floor().max(0.0) as usize;
+        let row = (py / metrics.cell_height as f64).floor().max(0.0) as usize;
+        Some((
+            col.min(cols.saturating_sub(1)),
+            row.min(rows.saturating_sub(1)),
+        ))
+    }
+
+    fn link_at(&self, gl_area: &TermArea, x: f64, y: f64) -> Option<LinkHit> {
+        let (col, row) = self.pixel_to_cell(gl_area, x, y)?;
+        self.terminal.lock_ui().session.link_at(col, row)
     }
 }
 

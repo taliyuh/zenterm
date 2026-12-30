@@ -208,6 +208,16 @@ pub struct SearchMatch {
     pub end_col: usize,
 }
 
+/// A link under the pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkHit {
+    pub uri: String,
+    /// The cells of an address found in the text, as `(row, first column, last
+    /// column)`. Empty for a link the program marked as one (OSC 8): its cells
+    /// carry the address themselves.
+    pub cells: Vec<(usize, usize, usize)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickSelectKind {
     Url,

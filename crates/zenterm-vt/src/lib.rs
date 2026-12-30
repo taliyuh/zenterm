@@ -1,10 +1,12 @@
 pub mod firewall;
 pub mod images;
+pub mod links;
 pub mod session;
 pub mod types;
 
 pub use firewall::*;
 pub use images::*;
+pub use links::link_uri;
 pub use session::*;
 pub use types::*;
 
@@ -434,6 +436,60 @@ mod tests {
         assert_eq!(s.hyperlink_at(3, 0).as_deref(), Some("https://example.com/"));
         assert_eq!(s.hyperlink_at(1, 1), None);
         assert_eq!(s.find_quick_select_matches()[0].text, "https://example.com/");
+    }
+
+    fn hit(uri: &str, cells: &[(usize, usize, usize)]) -> Option<LinkHit> {
+        Some(LinkHit { uri: uri.to_string(), cells: cells.to_vec() })
+    }
+
+    #[test]
+    fn a_link_knows_its_cells() {
+        let mut s = sized_session(20, 5);
+        s.feed(b"at https://example.com/abc. localhost:80");
+        let url = hit("https://example.com/abc", &[(0, 3, 19), (1, 0, 5)]);
+        assert_eq!(s.link_at(3, 0), url);
+        assert_eq!(s.link_at(5, 1), url);
+        assert_eq!(s.link_at(6, 1), None, "the full stop");
+        assert_eq!(s.link_at(8, 1), hit("http://localhost:80", &[(1, 8, 19)]));
+
+        let mut s = sized_session(20, 5);
+        s.feed(b"\x1b]8;;https://example.com/x\x1b\\text\x1b]8;;\x1b\\");
+        assert_eq!(s.link_at(1, 0), hit("https://example.com/x", &[]));
+    }
+
+    #[test]
+    fn follows_an_address_a_full_screen_program_broke() {
+        let screen = |rows: &[&str]| {
+            let mut s = sized_session(24, 8);
+            s.feed(b"\x1b[?1049h\x1b[H");
+            s.feed(rows.join("\r\n").as_bytes());
+            s
+        };
+        // The way Claude Code shows a message, one cell free at the right.
+        let s = screen(&["> https://example.com/a", "  bcdefghijklmnopqrstuv", "  wxyz ok", "  more"]);
+        let whole = "https://example.com/abcdefghijklmnopqrstuvwxyz";
+        let cells = [(0, 2, 22), (1, 2, 22), (2, 2, 5)];
+        for (col, row) in [(2, 0), (22, 0), (2, 1), (22, 1), (2, 2), (5, 2)] {
+            assert_eq!(s.link_at(col, row), hit(whole, &cells), "{col}, {row}");
+        }
+        assert_eq!(s.link_at(0, 1), None);
+        assert_eq!(s.link_at(7, 2), None);
+        let qs = s.find_quick_select_matches();
+        assert_eq!(qs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), [whole]);
+        assert_eq!((qs[0].row, qs[0].start_col, qs[0].end_row, qs[0].end_col), (0, 2, 2, 5));
+
+        // Not the same address: too short, another column, an address of its own.
+        for (rows, first) in [
+            (["  https://example.com", "  next"], "https://example.com"),
+            (["  https://example.com/a", "next"], "https://example.com/a"),
+            (["  https://example.com/a", "  https://b.example/x"], "https://example.com/a"),
+        ] {
+            assert_eq!(screen(&rows).hyperlink_at(4, 0).as_deref(), Some(first), "{rows:?}");
+        }
+        // Text that fills its row is no address, nor is what follows it.
+        let s = screen(&["  /usr/share/doc/abcdefg", "  usr/lib"]);
+        assert_eq!(s.link_at(4, 1), None);
+        assert_eq!(s.find_quick_select_matches()[0].text, "/usr/share/doc/abcdefg");
     }
 
     #[test]
