@@ -1,0 +1,7 @@
+# Updates for zenterm. To stop them, delete this file or add the line "Enabled: no".
+Types: deb
+URIs: https://taliyuh.github.io/zenterm/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /usr/share/keyrings/zenterm-archive-keyring.gpg

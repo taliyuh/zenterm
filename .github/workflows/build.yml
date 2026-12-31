@@ -1,7 +1,8 @@
 name: build
 
 # Every push: run the tests and build the packages.
-# A tag like v0.1.0 also publishes them as a release.
+# A tag like v0.1.0 also publishes them as a release, and puts the .deb into
+# the apt repository on GitHub Pages that installed copies get updates from.
 on:
   push:
     branches: [main]
@@ -75,7 +76,58 @@ jobs:
           name: zenterm-packages
           path: dist
 
+      # The new .deb sends people to the apt repository, so find out before
+      # the release, not after it, if the repository can't be built.
+      - name: Check that the apt repository can be signed
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+          scripts/apt-repo.sh dist "$RUNNER_TEMP/apt"
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --title "zenterm ${GITHUB_REF_NAME#v}" --generate-notes
+
+  apt:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+    steps:
+      - uses: actions/checkout@v7
+
+      # Each deploy replaces the whole site, so the older versions come along.
+      - name: Download the .deb of every release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' >tags
+          while read -r tag; do
+            gh release download "$tag" --pattern '*_amd64.deb' --dir debs
+          done <tags
+
+      - name: Build the apt repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+          mkdir site
+          scripts/apt-repo.sh debs site/apt
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - uses: actions/deploy-pages@v5
+        id: deploy
