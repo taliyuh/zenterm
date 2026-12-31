@@ -2069,7 +2069,7 @@ checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zenterm-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "glow",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "zenterm-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "notify",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "zenterm-pty"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
  "tempfile",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "zenterm-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fontdb",
  "glow",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "zenterm-vt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "base64",
