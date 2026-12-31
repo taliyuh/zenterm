@@ -1,0 +1,7 @@
+#!/bin/sh
+# Turns the updates on again after "apt remove", see postrm.
+set -e
+SOURCES=/etc/apt/sources.list.d/zenterm.sources
+if [ "$1" = install ] && [ -e "$SOURCES.disabled" ] && [ ! -e "$SOURCES" ]; then
+  mv "$SOURCES.disabled" "$SOURCES"
+fi

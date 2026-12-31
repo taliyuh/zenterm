@@ -129,14 +129,14 @@ These are recordings of the real app. Only the files and names in them are made 
 
 **Ubuntu 26.04 or newer**, on a computer with an Intel or AMD processor:
 
-1. Download [**zenterm_0.1.0_amd64.deb**](https://github.com/taliyuh/zenterm/releases/download/v0.1.0/zenterm_0.1.0_amd64.deb) (2 MB).
+1. Download [**zenterm_0.2.0_amd64.deb**](https://github.com/taliyuh/zenterm/releases/download/v0.2.0/zenterm_0.2.0_amd64.deb) (2 MB).
 2. Install it:
 
 ```bash
-sudo apt install ~/Downloads/zenterm_0.1.0_amd64.deb
+sudo apt install ~/Downloads/zenterm_0.2.0_amd64.deb
 ```
 
-zenterm is now in your app menu.
+zenterm is now in your app menu. Updates come together with those for the rest of your system.
 
 <details>
 <summary><b>Arch and other new systems</b></summary>
@@ -151,7 +151,7 @@ sudo pacman -S --needed gtk4 libadwaita ttf-fira-code
 Then download and install zenterm:
 
 ```bash
-curl -L https://github.com/taliyuh/zenterm/releases/download/v0.1.0/zenterm-0.1.0-x86_64.tar.gz | tar xz && ./zenterm-0.1.0-x86_64/install.sh
+curl -L https://github.com/taliyuh/zenterm/releases/download/v0.2.0/zenterm-0.2.0-x86_64.tar.gz | tar xz && ./zenterm-0.2.0-x86_64/install.sh
 ```
 
 It goes into `~/.local`, so it needs no root and changes nothing else.
@@ -208,12 +208,22 @@ Delete that file to go back.
 <summary><b>Update or remove it</b></summary>
 <br>
 
-zenterm never checks for updates by itself. New versions are on the [releases page](https://github.com/taliyuh/zenterm/releases), and you install them the same way. If you built it yourself, run `git pull && ./install.sh` in the `zenterm` folder.
-
-To remove the `.deb`:
+zenterm never checks for updates by itself. If you installed the `.deb`, apt does it, together with the rest of your system:
 
 ```bash
-sudo apt remove zenterm
+sudo apt update && sudo apt upgrade
+```
+
+For this, the `.deb` adds the zenterm package source to apt, and the key that proves an update is genuine. If you don’t want it, delete `/etc/apt/sources.list.d/zenterm.sources`. It stays deleted.
+
+**Version 0.1.0 can’t do this yet.** If you have it, install the newest `.deb` from the [releases page](https://github.com/taliyuh/zenterm/releases) by hand, once. After that, updates come through apt.
+
+If you used the `.tar.gz`, install the new one from the releases page the same way. If you built zenterm yourself, run `git pull && ./install.sh` in the `zenterm` folder.
+
+To remove the `.deb`, and the package source with it:
+
+```bash
+sudo apt purge zenterm
 ```
 
 To remove any other install:
@@ -281,7 +291,7 @@ cargo test --workspace
 cargo run --release -p zenterm-app
 ```
 
-[`scripts/package.sh`](scripts/package.sh) makes the `.deb` and the `.tar.gz`, and [`scripts/guibench.sh`](scripts/guibench.sh) measures speed and memory.
+[`scripts/package.sh`](scripts/package.sh) makes the `.deb` and the `.tar.gz`, [`scripts/apt-repo.sh`](scripts/apt-repo.sh) the apt repository, and [`scripts/guibench.sh`](scripts/guibench.sh) measures speed and memory.
 
 <details>
 <summary><b>Where the numbers come from</b></summary>
@@ -299,7 +309,7 @@ Measured with version 0.1.0 on a laptop with an AMD Ryzen 5 7535HS and Ubuntu 26
 
 ## Limits
 
-zenterm is young: this is version 0.1.
+zenterm is young: this is version 0.2.
 
 - It needs a recent Linux. GTK 4.20 came out in 2025, so Ubuntu 24.04 and Debian 13 are too old.
 - Grey suggestions, times and jumping between commands work in bash, zsh and fish on your own computer. In a container or over SSH you get the colours, tabs and panes, but no suggestions.

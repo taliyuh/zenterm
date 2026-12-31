@@ -1,0 +1,13 @@
+#!/bin/sh
+# "apt remove" keeps files in /etc but deletes the key, and then every "apt update"
+# would complain about this source. So it is set aside until zenterm is installed again.
+set -e
+SOURCES=/etc/apt/sources.list.d/zenterm.sources
+case "$1" in
+  remove | abort-install)
+    if [ -e "$SOURCES" ]; then mv "$SOURCES" "$SOURCES.disabled"; fi
+    ;;
+  purge)
+    rm -f "$SOURCES.disabled"
+    ;;
+esac
