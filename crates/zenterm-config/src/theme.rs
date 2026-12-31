@@ -88,7 +88,7 @@ pub struct SemanticColors {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnsiPalette {
-    /// Colors 0..15
+    /// Colours 0..15
     pub colors: [RgbColor; 16],
 }
 

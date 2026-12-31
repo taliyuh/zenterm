@@ -323,6 +323,25 @@ fn continuation_prompts_are_left_alone() {
 }
 
 #[test]
+fn ctrl_enter_adds_a_line_without_running_the_command() {
+    for shell in SHELLS {
+        let Some(mut sh) = Shell::start(shell, 60, PLAIN) else { continue };
+        sh.send(b"echo one");
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let bytes = sh.term.encode_key(TermKey::Enter, ctrl).unwrap();
+        sh.send(&bytes);
+        sh.send(b"echo two");
+        assert!(!sh.screen().contains("\none\n"), "{shell} ran it\n{}", sh.screen());
+        assert_eq!(sh.text_at_cursor(), "echo two@", "{shell}\n{}", sh.screen());
+        sh.line(-1);
+        let at = sh.text_at_cursor();
+        assert!(at.starts_with("$ echo") && at.replace('@', "") == "$ echo one", "{shell}: {at}\n{}", sh.screen());
+        sh.key(TermKey::Enter);
+        assert!(sh.screen().contains("\none\ntwo\n"), "{shell}\n{}", sh.screen());
+    }
+}
+
+#[test]
 fn a_command_from_history_can_be_edited_line_by_line() {
     for shell in SHELLS {
         let Some(mut sh) = Shell::start(shell, 60, PLAIN) else { continue };

@@ -162,7 +162,7 @@ impl TerminalSession {
     /// Whether the text of a row goes on in the next one without a newline. Not
     /// every shell leaves the wrapping to the terminal, so a full row counts too,
     /// unless what fills it is a prompt at the right edge.
-    fn wraps(&self, line: i32, start: Cursor) -> bool {
+    fn prompt_row_wraps(&self, line: i32, start: Cursor) -> bool {
         let row = self.prompt_row(line);
         let last = &row[row.len() - 1];
         last.flags.contains(Flags::WRAPLINE)
@@ -215,7 +215,7 @@ impl TerminalSession {
         let cols = self.term.columns();
         let low = if line == start.0 {
             start.1
-        } else if self.shell_moves_lines && !self.wraps(line - 1, start) {
+        } else if self.shell_moves_lines && !self.prompt_row_wraps(line - 1, start) {
             let row = self.prompt_row(line);
             row.iter().position(|c| !is_blank(c)).unwrap_or(0)
         } else {
@@ -223,7 +223,7 @@ impl TerminalSession {
         };
         let high = if line == end.0 {
             end.1
-        } else if self.wraps(line, start) {
+        } else if self.prompt_row_wraps(line, start) {
             cols - 1
         } else {
             self.text_end(line, low, start)
@@ -250,7 +250,7 @@ impl TerminalSession {
             } else {
                 0
             };
-            let wraps = self.wraps(line, start);
+            let wraps = self.prompt_row_wraps(line, start);
             let to = if line == b.0 {
                 b.1
             } else if wraps {

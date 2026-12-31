@@ -4,7 +4,7 @@ use glow::HasContext;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use zenterm_config::ThemePalette;
-use zenterm_vt::{CursorShape, QuickSelectMatch, RenderSnapshot, UnderlineStyle};
+use zenterm_vt::{CursorShape, LinkHit, QuickSelectMatch, RenderSnapshot, UnderlineStyle};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PaneRenderState<'a> {
@@ -14,7 +14,7 @@ pub struct PaneRenderState<'a> {
     pub inactive_dim: f32,
     pub padding_x: u16,
     pub padding_y: u16,
-    pub hovered_link: Option<&'a str>,
+    pub hovered_link: Option<&'a LinkHit>,
     pub ctrl_held: bool,
     pub quick_select: Option<(&'a [QuickSelectMatch], &'a str)>,
     pub ghost_text: Option<(usize, usize, &'a str)>,
@@ -87,8 +87,8 @@ thread_local! {
     static SHARED_ATLAS_TEX: RefCell<HashMap<u64, SharedTexEntry>> = RefCell::new(HashMap::new());
 }
 
-/// Instanced OpenGL renderer for colored quads (backgrounds, decorations, cursor, hints)
-/// and textured quads (monochrome R8 glyphs, color RGBA8 emoji, inline images).
+/// Instanced OpenGL renderer for coloured quads (backgrounds, decorations, cursor, hints)
+/// and textured quads (monochrome R8 glyphs, colour RGBA8 emoji, inline images).
 pub struct TerminalRenderer {
     quad_program: glow::Program,
     glyph_program: glow::Program,
@@ -374,6 +374,10 @@ impl TerminalRenderer {
             let y = oy as f32 + row as f32 * ch;
             let mut bg_span: Option<(u16, u16, [u8; 3])> = None;
             let mut ov_span: Option<(u16, u16, [u8; 4])> = None;
+            let hovered_cols = state
+                .hovered_link
+                .and_then(|link| link.cells.iter().find(|&&(r, ..)| r == row as usize))
+                .map(|&(_, first, last)| first..=last);
 
             for (offset, cell) in row_cells.iter().enumerate() {
                 let cell_idx = cell_base + offset;
@@ -440,10 +444,11 @@ impl TerminalRenderer {
                     });
                 }
 
-                let is_hovered_link = cell.has_hyperlink()
-                    && state
-                        .hovered_link
-                        .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h));
+                let is_hovered_link = hovered_cols.as_ref().is_some_and(|cols| cols.contains(&(col as usize)))
+                    || cell.has_hyperlink()
+                        && state
+                            .hovered_link
+                            .is_some_and(|h| snapshot.hyperlink_for(cell_idx) == Some(h.uri.as_str()));
                 let underline = cell.flags.underline_style();
                 let has_underline = underline.is_some() || is_hovered_link;
                 let has_strike = cell.flags.strikeout();
@@ -502,7 +507,7 @@ impl TerminalRenderer {
                 scratch.quads.append(&mut scratch.row_overlays);
             }
 
-            // 2. Shape & rasterize visible rows into atlases.
+            // 2. Shape & rasterise visible rows into atlases.
             if (row as usize) < snapshot.rows {
                 let before = scratch.glyphs.len();
                 fonts.shape_row_into(snapshot, cell_base, row_cells.len(), &mut scratch.glyphs);
@@ -1076,9 +1081,9 @@ fn push_quad_inst(verts: &mut Vec<QuadInstance>, x: f32, y: f32, w: f32, h: f32,
     });
 }
 
-/// Text color of a cell. Text in an inactive pane fades towards the window
+/// Text colour of a cell. Text in an inactive pane fades towards the window
 /// shell, as cell backgrounds do. Fading it towards the cell's own background
-/// instead would make text on a colored background disappear.
+/// instead would make text on a coloured background disappear.
 fn effective_fg(
     cell: &zenterm_vt::CellSnapshot,
     theme: &ThemePalette,

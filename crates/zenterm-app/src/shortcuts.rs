@@ -38,7 +38,7 @@ const GROUPS: &[(&str, &[Row])] = &[
         ("swap-right", "Swap with pane on the right", &["<Alt><Shift>Right"]),
         ("swap-up", "Swap with pane above", &["<Alt><Shift>Up"]),
         ("swap-down", "Swap with pane below", &["<Alt><Shift>Down"]),
-        ("equalize-splits", "Equalize splits", &["<Ctrl><Shift>0", "<Ctrl>parenright"]),
+        ("equalize-splits", "Equalise splits", &["<Ctrl><Shift>0", "<Ctrl>parenright"]),
         ("rotate-split", "Rotate split", &["<Ctrl><Shift>k"]),
         ("cycle-layout", "Next layout", &["<Ctrl><Shift>l"]),
         ("break-pane-to-tab", "Move pane to a new tab", &["<Ctrl><Shift>b"]),
@@ -77,6 +77,7 @@ const TABS: &[Row] = &[
 
 /// Keys the terminal handles itself, only where they mean something.
 const IN_TERMINAL: &[(&str, &str)] = &[
+    ("New line without running the command", "<Ctrl>Return"),
     ("Up or down a line in a multi-line command", "<Ctrl>Up <Ctrl>Down"),
     ("Accept the suggestion", "Right"),
     ("Command history, at a prompt", "<Ctrl>r"),

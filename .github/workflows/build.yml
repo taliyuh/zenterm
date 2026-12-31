@@ -1,0 +1,81 @@
+name: build
+
+# Every push: run the tests and build the packages.
+# A tag like v0.1.0 also publishes them as a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 40
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config dpkg-dev \
+            rustc cargo libgtk-4-dev libadwaita-1-dev \
+            bash zsh fish fonts-firacode fontconfig
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ubuntu-26.04-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ubuntu-26.04-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build the packages
+        run: scripts/package.sh
+
+      - name: Install the .deb
+        run: |
+          apt-get install -y ./target/dist/*.deb
+          ldd /usr/bin/zenterm | tee /dev/stderr | (! grep -q 'not found')
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zenterm-packages
+          path: target/dist/*
+          if-no-files-found: error
+
+  release:
+    needs: packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: zenterm-packages
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "zenterm ${GITHUB_REF_NAME#v}" --generate-notes

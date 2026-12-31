@@ -29,7 +29,7 @@ pub(crate) fn encode(input: &KeyInput, modes: KeyModes) -> Option<Vec<u8>> {
             return Some(seq);
         }
     }
-    encode_legacy(input, modes.has(TermMode::APP_CURSOR))
+    encode_legacy(input, modes)
 }
 
 /// 1 + a bit for each modifier, as every CSI key encoding counts them.
@@ -62,7 +62,7 @@ fn shortcut_char(input: &KeyInput, ch: char) -> char {
     }
 }
 
-fn encode_legacy(input: &KeyInput, app_cursor: bool) -> Option<Vec<u8>> {
+fn encode_legacy(input: &KeyInput, modes: KeyModes) -> Option<Vec<u8>> {
     let mods = input.mods;
     let m = mod_param(mods);
     let with_alt = |bytes: &[u8]| {
@@ -83,6 +83,7 @@ fn encode_legacy(input: &KeyInput, app_cursor: bool) -> Option<Vec<u8>> {
             let ch = if mods.alt { shortcut_char(input, ch) } else { ch };
             with_alt(ch.encode_utf8(&mut [0; 4]).as_bytes())
         }
+        _ if is_new_line(input) => new_line(modes).to_vec(),
         TermKey::Enter | TermKey::KeypadEnter => with_alt(b"\r"),
         TermKey::BackTab => b"\x1b[Z".to_vec(),
         TermKey::Tab if mods.shift => b"\x1b[Z".to_vec(),
@@ -96,7 +97,7 @@ fn encode_legacy(input: &KeyInput, app_cursor: bool) -> Option<Vec<u8>> {
             let ss3 = m == 1
                 && match input.key {
                     TermKey::F(_) => code == 1,
-                    _ => code == 1 && app_cursor,
+                    _ => code == 1 && modes.has(TermMode::APP_CURSOR),
                 };
             match (code, m) {
                 _ if ss3 => vec![0x1B, b'O', last],
@@ -106,6 +107,22 @@ fn encode_legacy(input: &KeyInput, app_cursor: bool) -> Option<Vec<u8>> {
             }
         }
     })
+}
+
+pub(crate) fn is_new_line(input: &KeyInput) -> bool {
+    matches!(input.key, TermKey::Enter | TermKey::KeypadEnter) && input.mods.ctrl && !input.mods.alt
+}
+
+/// Ctrl+Enter: a new line in what is being typed, without sending it.
+/// Shells run the command on a bare LF too, but keep a pasted line break as
+/// text. Full-screen programs get LF (Ctrl+J), as a paste means other things
+/// there, e.g. in vim's normal mode.
+pub(crate) fn new_line(modes: KeyModes) -> &'static [u8] {
+    if modes.has(TermMode::BRACKETED_PASTE) && !modes.has(TermMode::ALT_SCREEN) {
+        b"\x1b[200~\r\x1b[201~"
+    } else {
+        b"\n"
+    }
 }
 
 /// Number and final byte of the keys that keep their CSI form everywhere.
@@ -179,11 +196,11 @@ fn encode_kitty(input: &KeyInput, modes: KeyModes) -> Option<Vec<u8>> {
             }
             TermKey::Enter | TermKey::Tab | TermKey::Backspace | TermKey::KeypadEnter if plain => {
                 return (input.action != KeyAction::Release)
-                    .then(|| encode_legacy(input, false))
+                    .then(|| encode_legacy(input, modes))
                     .flatten();
             }
             _ if !disambiguate && input.action == KeyAction::Press => {
-                return encode_legacy(input, modes.has(TermMode::APP_CURSOR));
+                return encode_legacy(input, modes);
             }
             _ => {}
         }
@@ -375,6 +392,7 @@ mod tests {
         assert_eq!(legacy(TermKey::Char('é'), NONE), "é");
         assert_eq!(legacy(TermKey::Keypad('5'), NONE), "5");
         assert_eq!(legacy(TermKey::KeypadEnter, NONE), "\r");
+        assert_eq!(legacy(TermKey::KeypadEnter, CTRL), "\n");
         assert_eq!(legacy(TermKey::Tab, SHIFT), "^[Z");
         assert_eq!(legacy(TermKey::Escape, ALT), "^^");
         assert_eq!(legacy(TermKey::Up, NONE), "^[A");
@@ -404,6 +422,7 @@ mod tests {
     fn modify_other_keys() {
         assert_eq!(enc(&key(TermKey::Enter, SHIFT), TermMode::empty(), 1), "^[27;2;13~");
         assert_eq!(enc(&key(TermKey::Enter, NONE), TermMode::empty(), 2), "\r");
+        assert_eq!(enc(&key(TermKey::Enter, CTRL), TermMode::empty(), 1), "^[27;5;13~");
         assert_eq!(enc(&key(TermKey::Char('a'), CTRL), TermMode::empty(), 1), "\x01");
         assert_eq!(enc(&key(TermKey::Char('a'), CTRL), TermMode::empty(), 2), "^[27;5;97~");
         assert_eq!(enc(&key(TermKey::Char('A'), SHIFT), TermMode::empty(), 2), "A");
@@ -422,6 +441,7 @@ mod tests {
         assert_eq!(k(TermKey::Escape, NONE), "^[27u");
         assert_eq!(k(TermKey::Enter, NONE), "\r");
         assert_eq!(k(TermKey::Enter, SHIFT), "^[13;2u");
+        assert_eq!(k(TermKey::Enter, CTRL), "^[13;5u");
         assert_eq!(k(TermKey::Backspace, NONE), "\x7f");
         assert_eq!(k(TermKey::Tab, SHIFT), "^[9;2u");
         assert_eq!(k(TermKey::BackTab, NONE), "^[9;2u");

@@ -175,7 +175,7 @@ fn wrap_pref_page(page: &adw::PreferencesPage) -> gtk4::ScrolledWindow {
     sc
 }
 
-/// Sample terminal lines in the colors the terminal itself uses.
+/// Sample terminal lines in the colours the terminal itself uses.
 fn preview_markup(theme: &ThemePalette) -> String {
     let ansi = |i: usize| theme.ansi.colors[i].to_hex();
     let sel = theme.selection_bg;
@@ -254,7 +254,7 @@ where
     grp.set_title("Theme &amp; Frame");
 
     let scheme_row = make_combo(
-        "Color Scheme",
+        "Colour Scheme",
         "Follow GNOME appearance or force dark/light",
         &["System", "Dark", "Light"],
         match cfg.appearance.color_scheme {
@@ -527,7 +527,7 @@ where
 {
     let page = adw::PreferencesPage::new();
     let grp = adw::PreferencesGroup::new();
-    grp.set_title("Terminal Behavior");
+    grp.set_title("Terminal Behaviour");
 
     grp.add(&make_combo(
         "Cursor Style",
@@ -718,7 +718,7 @@ where
     ));
 
     grp.add(&make_switch(
-        "Sanitize Window Titles",
+        "Sanitise Window Titles",
         "Strips control characters and Unicode BiDi overrides from OSC 0/2",
         cfg.security.sanitize_titles,
         move |on| apply_edit(&["security", "sanitize_titles"], toml_edit::value(on)),

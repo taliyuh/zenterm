@@ -1025,7 +1025,11 @@ impl ZenWindow {
                                 let shift = state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
                                 let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
                                 if ctrl {
-                                    crate::renderer::open_uri(&matched.text);
+                                    let uri = match matched.kind {
+                                        zenterm_vt::QuickSelectKind::Url => zenterm_vt::link_uri(&matched.text),
+                                        _ => matched.text.clone(),
+                                    };
+                                    crate::renderer::open_uri(&uri);
                                 } else {
                                     if let Some(d) = gtk4::gdk::Display::default() {
                                         d.clipboard().set_text(&matched.text);
@@ -1034,7 +1038,8 @@ impl ZenWindow {
                                         p.write_paste_text(&matched.text);
                                     }
                                 }
-                                zw.show_hud(format!("Copied {}", matched.text));
+                                let done = if ctrl { "Opened" } else { "Copied" };
+                                zw.show_hud(format!("{done} {}", matched.text));
                             }
                             qs.active = false;
                             qs.matches.clear();
@@ -1053,6 +1058,26 @@ impl ZenWindow {
             }
         ));
         self.window.add_controller(qs_ctrl);
+
+        let ctrl_keys = gtk4::EventControllerKey::new();
+        ctrl_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let is_ctrl = |key| matches!(key, gtk4::gdk::Key::Control_L | gtk4::gdk::Key::Control_R);
+        ctrl_keys.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = zw)] self,
+            #[upgrade_or] glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if is_ctrl(key) {
+                    zw.set_ctrl_held(true);
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        ctrl_keys.connect_key_released(glib::clone!(#[weak(rename_to = zw)] self, move |_, key, _, _| {
+            if is_ctrl(key) {
+                zw.set_ctrl_held(false);
+            }
+        }));
+        self.window.add_controller(ctrl_keys);
     }
 
     pub fn open_history_overlay(&self) {
@@ -1086,7 +1111,7 @@ impl ZenWindow {
             ("Unsplit Tab into Separate Tabs", "unsplit-tab"),
             ("Cycle Split Layout", "cycle-layout"),
             ("Rotate Active Split", "rotate-split"),
-            ("Equalize Split Ratios", "equalize-splits"),
+            ("Equalise Split Ratios", "equalize-splits"),
             ("Toggle Broadcast Input to Tab", "toggle-broadcast"),
             ("Toggle Pane Zoom", "toggle-zoom"),
             ("Search Command History", "history-search"),
@@ -1967,6 +1992,10 @@ impl ZenWindow {
         self.window.connect_is_active_notify(glib::clone!(#[weak(rename_to = zw)] self, move |win| {
             let active = win.is_active();
             zw.tab_strip.set_backdrop(!active);
+            if !active {
+                // The browser a Ctrl+click opened gets the release of Ctrl.
+                zw.set_ctrl_held(false);
+            }
             if let Some(pane) = zw.active_pane() {
                 pane.set_window_focused(active);
                 if active && !zw.any_overlay_open() {
@@ -1976,12 +2005,36 @@ impl ZenWindow {
         }));
     }
 
+    /// Tells the panes on screen, as the pointer may rest on a link in one that
+    /// doesn't have the keyboard.
+    fn set_ctrl_held(&self, held: bool) {
+        for pane in self.active_tree().iter().flat_map(|tree| tree.all_panes()) {
+            pane.set_ctrl_held(held);
+        }
+    }
+
     fn wire_actions(self: &Rc<Self>) {
         let add_action = |name: &str, f: WindowAction| {
             let action = gtk4::gio::SimpleAction::new(name, None);
             action.connect_activate(glib::clone!(#[weak(rename_to = zw)] self, move |_, _| f(&zw)));
             self.window.add_action(&action);
         };
+
+        // These two get the address of the link that was right-clicked.
+        let add_link_action = |name: &str, f: fn(&ZenWindow, &str)| {
+            let action = gtk4::gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            action.connect_activate(glib::clone!(#[weak(rename_to = zw)] self, move |_, uri| {
+                if let Some(uri) = uri.and_then(|v| v.str()) {
+                    f(&zw, uri);
+                }
+            }));
+            self.window.add_action(&action);
+        };
+        add_link_action("open-link", |_, uri| crate::renderer::open_uri(uri));
+        add_link_action("copy-link", |zw, uri| {
+            zw.window.clipboard().set_text(uri);
+            zw.show_hud(format!("Copied {uri}"));
+        });
 
         add_action("new-tab", Box::new(|zw| zw.spawn_tab(None, None)));
 
@@ -2121,7 +2174,7 @@ impl ZenWindow {
             Box::new(|zw| {
                 if let Some(tree) = zw.active_tree() {
                     tree.equalize_ratios();
-                    zw.show_hud("Equalized splits".to_string());
+                    zw.show_hud("Equalised splits".to_string());
                 }
             }),
         );

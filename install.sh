@@ -13,6 +13,9 @@ mkdir -p "$HOME/.local/bin" \
 install -m 755 "$ROOT_DIR/target/release/zenterm" "$HOME/.local/bin/zenterm"
 install -m 644 "$ROOT_DIR/assets/dev.zenterm.Terminal.desktop" \
   "$HOME/.local/share/applications/dev.zenterm.Terminal.desktop"
+# The full path, so the menu entry also works where ~/.local/bin is not in the PATH.
+sed -i "s|^Exec=zenterm|Exec=$HOME/.local/bin/zenterm|" \
+  "$HOME/.local/share/applications/dev.zenterm.Terminal.desktop"
 install -m 644 "$ROOT_DIR/assets/dev.zenterm.Terminal.svg" \
   "$HOME/.local/share/icons/hicolor/scalable/apps/dev.zenterm.Terminal.svg"
 

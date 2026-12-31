@@ -2,8 +2,9 @@ use crate::firewall::SecurityAndExtensionFilter;
 use crate::images::{ImageStore, DEFAULT_IMAGE_BUDGET_BYTES};
 use crate::keys::{self, KeyModes};
 use crate::prompt_move::LineMove;
+use crate::links::{find_urls, has_scheme, is_url_char, link_uri};
 use crate::types::{
-    CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, KeyInput, Modifiers,
+    CellFlags, CellSnapshot, CursorShape, CursorSnapshot, HyperlinkTable, KeyAction, KeyInput, LinkHit, Modifiers,
     MouseAction, MouseButton, MouseMode, PasteFlag, PasteSafetyReport, PromptMark, PromptRedraw, QuickSelectKind,
     QuickSelectMatch, RenderSnapshot, RowAnnotation, SearchMatch, SearchQuery, SemanticZoneTracker,
     TermControl, TermKey, VtEvent,
@@ -39,12 +40,13 @@ const MAX_WRAPPED_TOKEN: usize = 4096;
 /// How long an app may keep a half-drawn frame off the screen.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s<>\[\]()'"`]+"#).expect("url regex"));
+/// How many cells a full-screen program may leave free at the right edge of a
+/// row it filled with an address.
+const FILLED_ROW_MARGIN: usize = 2;
 
+/// What else than web addresses gets a label in quick select.
 static QUICK_SELECT_RES: LazyLock<Vec<(QuickSelectKind, Regex)>> = LazyLock::new(|| {
     [
-        (QuickSelectKind::Url, r#"https?://[^\s<>\[\]()'"`]+"#),
         (
             QuickSelectKind::Uuid,
             r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
@@ -1898,11 +1900,11 @@ impl TerminalSession {
         let top = -(grid.display_offset() as i32);
         let bottom = top + self.term.screen_lines() as i32 - 1;
         let reach = (MAX_WRAPPED_TOKEN / cols + 1) as i32;
-        let wraps = |line: i32| grid[Line(line)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let goes_on = |line: i32| self.wraps(Line(line)) || self.broken_url(Line(line)).is_some();
 
         let highest = (top - reach).max(self.term.topmost_line().0);
         let mut line = top;
-        while line > highest && wraps(line - 1) {
+        while line > highest && goes_on(line - 1) {
             line -= 1;
         }
         let lowest = (bottom + reach).min(self.term.bottommost_line().0);
@@ -1916,16 +1918,20 @@ impl TerminalSession {
             let first = line;
             text.clear();
             byte_to_cell.clear();
+            let mut from = 0;
             loop {
                 let row_start = (line - first) as usize * cols;
-                for (col, cell) in grid[Line(line)][..Column(cols)].iter().enumerate() {
+                let broken = self.broken_url(Line(line)).filter(|_| line < lowest);
+                let to = broken.map_or(cols, |(last, _)| last.0 + 1);
+                for (col, cell) in grid[Line(line)][..Column(to)].iter().enumerate().skip(from) {
                     if !is_spacer(cell) {
                         text.push(cell.c);
                         byte_to_cell.resize(text.len(), row_start + col);
                     }
                 }
+                from = broken.map_or(0, |(_, first)| first.0);
                 line += 1;
-                if line > lowest || !wraps(line - 1) {
+                if line > lowest || !(broken.is_some() || self.wraps(Line(line - 1))) {
                     break;
                 }
             }
@@ -1934,23 +1940,25 @@ impl TerminalSession {
             taken.resize(text.len(), false);
             let shown_from = (top - first).max(0) as usize * cols;
             let shown_to = (bottom - first + 1) as usize * cols - 1;
-            for (kind, re) in &*QUICK_SELECT_RES {
-                for m in re.find_iter(&text) {
-                    if m.is_empty() || taken[m.range()].contains(&true) {
-                        continue;
-                    }
-                    taken[m.range()].fill(true);
-                    let (start, end) = (byte_to_cell[m.start()], byte_to_cell[m.end() - 1]);
-                    if end < shown_from || start > shown_to {
-                        continue;
-                    }
-                    let place = |cell: usize| {
-                        ((first - top + (cell / cols) as i32) as usize, cell % cols)
-                    };
-                    let (row, start_col) = place(start.max(shown_from));
-                    let (end_row, end_col) = place(end.min(shown_to));
-                    raw_matches.push((row, start_col, end_row, end_col, m.as_str().to_string(), *kind));
+            let urls = find_urls(&text).into_iter().map(|m| (QuickSelectKind::Url, m));
+            let others = QUICK_SELECT_RES
+                .iter()
+                .flat_map(|(kind, re)| re.find_iter(&text).map(|m| (*kind, m.range())));
+            for (kind, m) in urls.chain(others) {
+                if m.is_empty() || taken[m.clone()].contains(&true) {
+                    continue;
                 }
+                taken[m.clone()].fill(true);
+                let (start, end) = (byte_to_cell[m.start], byte_to_cell[m.end - 1]);
+                if end < shown_from || start > shown_to {
+                    continue;
+                }
+                let place = |cell: usize| {
+                    ((first - top + (cell / cols) as i32) as usize, cell % cols)
+                };
+                let (row, start_col) = place(start.max(shown_from));
+                let (end_row, end_col) = place(end.min(shown_to));
+                raw_matches.push((row, start_col, end_row, end_col, text[m].to_string(), kind));
             }
         }
 
@@ -2095,10 +2103,12 @@ impl TerminalSession {
 
     /// The bytes the running app expects for a key, or `None` if it gets nothing.
     pub fn encode_key_input(&self, input: &KeyInput) -> Option<Vec<u8>> {
-        keys::encode(
-            input,
-            KeyModes { term: *self.term.mode(), modify_other_keys: self.modify_other_keys },
-        )
+        let modes = KeyModes { term: *self.term.mode(), modify_other_keys: self.modify_other_keys };
+        // fish asks for the kitty protocol, but runs the command on Ctrl+Enter.
+        if keys::is_new_line(input) && self.has_prompt_mark() {
+            return (input.action != KeyAction::Release).then(|| keys::new_line(modes).to_vec());
+        }
+        keys::encode(input, modes)
     }
 
     /// Whether the app wants to know when keys are let go.
@@ -2180,6 +2190,10 @@ impl TerminalSession {
     }
 
     pub fn hyperlink_at(&self, col: usize, row: usize) -> Option<String> {
+        self.link_at(col, row).map(|link| link.uri)
+    }
+
+    pub fn link_at(&self, col: usize, row: usize) -> Option<LinkHit> {
         let point = self.viewport_to_grid_point(col, row);
         let cols = self.term.columns();
         if col >= cols {
@@ -2188,64 +2202,137 @@ impl TerminalSession {
         let cell = &self.term.grid()[point];
         if let Some(h) = cell.hyperlink() {
             if !h.uri().starts_with(MARK_SCHEME) {
-                return Some(h.uri().to_string());
+                return Some(LinkHit { uri: h.uri().to_string(), cells: Vec::new() });
             }
         }
         self.plain_url_at(point)
     }
 
-    /// The plain HTTP(S) URL at `point`, also when it wraps onto other rows.
-    /// This runs on every pointer move, so it reads no further than the URL.
-    fn plain_url_at(&self, point: Point) -> Option<String> {
+    /// The web address in the text at `point`, also when it goes on on other
+    /// rows. This runs on every pointer move, so it reads no further than the
+    /// address.
+    fn plain_url_at(&self, point: Point) -> Option<LinkHit> {
         let grid = self.term.grid();
-        let last_col = self.term.columns() - 1;
-        let wraps = |line: Line| grid[line][Column(last_col)].flags.contains(Flags::WRAPLINE);
-        let in_url = |cell: &Cell| is_spacer(cell) || is_url_char(cell.c);
         if !in_url(&grid[point]) {
             return None;
         }
-
         let mut start = point;
         for _ in 0..MAX_WRAPPED_TOKEN {
-            let before = if start.column.0 > 0 {
-                Point::new(start.line, start.column - 1)
-            } else if start.line > self.term.topmost_line() && wraps(start.line - 1) {
-                Point::new(start.line - 1, Column(last_col))
-            } else {
-                break;
-            };
-            if !in_url(&grid[before]) {
-                break;
+            match self.cell_before(start).filter(|&p| in_url(&grid[p])) {
+                Some(before) => start = before,
+                None => break,
             }
-            start = before;
         }
 
         let mut text = String::new();
+        // The cell of every byte of `text`.
+        let mut byte_to_cell = Vec::new();
         let mut target = 0;
-        let mut at = start;
+        let mut at = Some(start);
         for _ in 0..2 * MAX_WRAPPED_TOKEN {
-            let cell = &grid[at];
-            if !in_url(cell) {
-                break;
-            }
-            if !is_spacer(cell) {
-                if at <= point {
-                    target = text.len();
-                }
-                text.push(cell.c);
-            }
-            at = if at.column.0 < last_col {
-                Point::new(at.line, at.column + 1)
-            } else if at.line < self.term.bottommost_line() && wraps(at.line) {
-                Point::new(at.line + 1, Column(0))
-            } else {
+            let Some(p) = at.filter(|&p| in_url(&grid[p])) else {
                 break;
             };
+            if !is_spacer(&grid[p]) {
+                if p <= point {
+                    target = text.len();
+                }
+                text.push(grid[p].c);
+                byte_to_cell.resize(text.len(), p);
+            }
+            at = self.cell_after(p);
         }
-        URL_RE
-            .find_iter(&text)
-            .find(|m| m.range().contains(&target))
-            .map(|m| m.as_str().to_string())
+
+        let url = find_urls(&text).into_iter().find(|m| m.contains(&target))?;
+        let top = -(grid.display_offset() as i32);
+        let mut cells: Vec<(usize, usize, usize)> = Vec::new();
+        for p in &byte_to_cell[url.clone()] {
+            let Ok(row) = usize::try_from(p.line.0 - top) else {
+                continue;
+            };
+            match cells.last_mut() {
+                Some((r, _, last)) if *r == row => *last = p.column.0,
+                _ => cells.push((row, p.column.0, p.column.0)),
+            }
+        }
+        Some(LinkHit { uri: link_uri(&text[url]), cells })
+    }
+
+    fn wraps(&self, line: Line) -> bool {
+        let last = Column(self.term.columns() - 1);
+        self.term.grid()[line][last].flags.contains(Flags::WRAPLINE)
+    }
+
+    /// The cell before `p` in the same text, if there is one.
+    fn cell_before(&self, p: Point) -> Option<Point> {
+        let above = (p.line > self.term.topmost_line()).then(|| p.line - 1);
+        if p.column.0 > 0 {
+            let before = Point::new(p.line, p.column - 1);
+            if !is_blank(&self.term.grid()[before]) {
+                return Some(before);
+            }
+        } else if let Some(line) = above.filter(|&l| self.wraps(l)) {
+            return Some(Point::new(line, Column(self.term.columns() - 1)));
+        }
+        let (last, first) = self.broken_url(above?)?;
+        (first == p.column).then(|| Point::new(p.line - 1, last))
+    }
+
+    /// The cell after `p` in the same text, if there is one.
+    fn cell_after(&self, p: Point) -> Option<Point> {
+        if p.column.0 + 1 < self.term.columns() {
+            let after = Point::new(p.line, p.column + 1);
+            if !is_blank(&self.term.grid()[after]) {
+                return Some(after);
+            }
+        } else if p.line < self.term.bottommost_line() && self.wraps(p.line) {
+            return Some(Point::new(p.line + 1, Column(0)));
+        }
+        let (last, first) = self.broken_url(p.line)?;
+        (last == p.column).then(|| Point::new(p.line + 1, first))
+    }
+
+    /// Where an address goes on when a full-screen program, such as Claude
+    /// Code, broke it itself: its last cell on `line` and its first on the next
+    /// row. Nothing marks such rows as one line, so this asks for an address
+    /// that fills its row, with the next row starting right below its start.
+    fn broken_url(&self, line: Line) -> Option<(Column, Column)> {
+        if !self.is_alt_screen() {
+            return None;
+        }
+        let (first, last) = self.filled_row(line)?;
+        let (mut start, mut end) = (line, last);
+        while !self.row_text(start, first, end).contains("://") {
+            if start <= self.term.topmost_line() {
+                return None;
+            }
+            start -= 1;
+            end = self.filled_row(start).filter(|row| row.0 == first)?.1;
+        }
+        Some((last, first))
+    }
+
+    /// The unbroken text at the end of `line`, if it reaches the right edge and
+    /// the text of the next row starts in the same column.
+    fn filled_row(&self, line: Line) -> Option<(Column, Column)> {
+        if line >= self.term.bottommost_line() || self.wraps(line) {
+            return None;
+        }
+        let cols = self.term.columns();
+        let row = &self.term.grid()[line];
+        let edge = cols.saturating_sub(FILLED_ROW_MARGIN + 1);
+        let last = (edge..cols).rev().find(|&c| !is_blank(&row[Column(c)]))?;
+        let first = (0..=last).rev().take_while(|&c| in_url(&row[Column(c)])).last()?;
+
+        let below = line + 1i32;
+        let next = &self.term.grid()[below];
+        let starts = (0..cols).find(|&c| !is_blank(&next[Column(c)]))?;
+        let own_address = has_scheme(&self.row_text(below, Column(starts), Column((starts + 7).min(cols - 1))));
+        (starts == first && in_url(&next[Column(starts)]) && !own_address).then_some((Column(first), Column(last)))
+    }
+
+    fn row_text(&self, line: Line, first: Column, last: Column) -> String {
+        self.term.grid()[line][first..last + 1].iter().map(|cell| cell.c).collect()
     }
 
     fn viewport_to_grid_point(&self, col: usize, row: usize) -> Point {
@@ -2499,10 +2586,14 @@ fn generate_hint_labels(count: usize) -> Vec<String> {
     labels
 }
 
-/// The characters `URL_RE` allows after the scheme.
 #[inline]
-fn is_url_char(c: char) -> bool {
-    !c.is_whitespace() && !matches!(c, '<' | '>' | '[' | ']' | '(' | ')' | '\'' | '"' | '`')
+fn in_url(cell: &Cell) -> bool {
+    is_spacer(cell) || is_url_char(cell.c)
+}
+
+#[inline]
+fn is_blank(cell: &Cell) -> bool {
+    !is_spacer(cell) && matches!(cell.c, ' ' | '\0')
 }
 
 #[inline]
