@@ -30,7 +30,8 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git build-essential pkg-config dpkg-dev \
             rustc cargo libgtk-4-dev libadwaita-1-dev \
-            bash zsh fish fonts-firacode fontconfig
+            bash zsh fish fonts-firacode fontconfig \
+            xvfb xauth python3 libgl1-mesa-dri libegl-mesa0
 
       - uses: actions/checkout@v7
 
@@ -52,6 +53,12 @@ jobs:
         run: |
           apt-get install -y ./target/dist/*.deb
           ldd /usr/bin/zenterm | tee /dev/stderr | (! grep -q 'not found')
+
+      - name: Check that the app works
+        run: xvfb-run -a -s '-screen 0 1280x800x24' env ZENTERM_SELF_TEST=1 timeout 60 zenterm --standalone
+
+      - name: Check that the app is fast and light
+        run: CHECK=1 xvfb-run -a -s '-screen 0 1280x800x24' scripts/guibench.sh /usr/bin/zenterm zenterm
 
       - uses: actions/upload-artifact@v7
         with:

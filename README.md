@@ -129,11 +129,11 @@ These are recordings of the real app. Only the files and names in them are made 
 
 **Ubuntu 26.04 or newer**, on a computer with an Intel or AMD processor:
 
-1. Download [**zenterm_0.2.0_amd64.deb**](https://github.com/taliyuh/zenterm/releases/download/v0.2.0/zenterm_0.2.0_amd64.deb) (2 MB).
+1. Download [**zenterm_0.2.1_amd64.deb**](https://github.com/taliyuh/zenterm/releases/download/v0.2.1/zenterm_0.2.1_amd64.deb) (2 MB).
 2. Install it:
 
 ```bash
-sudo apt install ~/Downloads/zenterm_0.2.0_amd64.deb
+sudo apt install ~/Downloads/zenterm_0.2.1_amd64.deb
 ```
 
 zenterm is now in your app menu. Updates come together with those for the rest of your system.
@@ -151,7 +151,7 @@ sudo pacman -S --needed gtk4 libadwaita ttf-fira-code
 Then download and install zenterm:
 
 ```bash
-curl -L https://github.com/taliyuh/zenterm/releases/download/v0.2.0/zenterm-0.2.0-x86_64.tar.gz | tar xz && ./zenterm-0.2.0-x86_64/install.sh
+curl -L https://github.com/taliyuh/zenterm/releases/download/v0.2.1/zenterm-0.2.1-x86_64.tar.gz | tar xz && ./zenterm-0.2.1-x86_64/install.sh
 ```
 
 It goes into `~/.local`, so it needs no root and changes nothing else.
@@ -233,6 +233,28 @@ rm ~/.local/bin/zenterm ~/.local/share/applications/dev.zenterm.Terminal.desktop
 ```
 
 Your settings stay in `~/.config/zenterm`, your command history in `~/.local/state/zenterm`.
+
+</details>
+
+<details>
+<summary><b>What changed in each version</b></summary>
+<br>
+
+**0.2.1**
+- Full-screen programs get every key, mouse click and scroll the way they expect it.
+- <kbd>Ctrl</kbd> <kbd>↑</kbd> and <kbd>Ctrl</kbd> <kbd>↓</kbd> move between the lines of a long command.
+- You can change the shortcuts in `config.toml`, and see them all in the “Keyboard Shortcuts” window.
+- zenterm asks before it closes a pane, tab or window where a program is still running.
+- Resizing the window no longer loses or repeats lines.
+- Better emoji, box lines and underlines, and text colours that stay readable on a light background.
+
+**0.2.0**
+- If you installed the `.deb`, updates come through apt.
+- Links are underlined when you point at them, open the right address, and can be copied with a right click.
+- <kbd>Ctrl</kbd> <kbd>Enter</kbd> starts a new line without running the command.
+
+**0.1.0**
+- The first version.
 
 </details>
 
