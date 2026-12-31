@@ -4,7 +4,8 @@
 #   zenterm-<version>-<arch>.tar.gz    for other distributions, with its own install.sh
 #   SHA256SUMS
 # usage: scripts/package.sh
-#   ZENTERM_BIN=path   package this binary instead of building one
+#   ZENTERM_BIN=path       package this binary instead of building one
+#   ZENTERM_APT_KEY=path   ship this public key instead of the one in assets
 # Needs dpkg-dev on top of the build dependencies in the README.
 set -euo pipefail
 
@@ -16,6 +17,14 @@ MAINTAINER="taliyuh <taliyuh@users.noreply.github.com>"
 VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 ARCH=$(dpkg --print-architecture)
 MACHINE=$(uname -m)
+APT_KEY=${ZENTERM_APT_KEY:-assets/zenterm-archive-keyring.gpg}
+
+# apt takes only a binary public key under this name. The first byte tells it from
+# an armored one, and from a private one, which must never be shipped.
+case "$(od -An -tx1 -N1 "$APT_KEY")" in
+  " 98" | " 99" | " c6") ;;
+  *) echo "$APT_KEY is not a binary public key (gpg --export)" >&2; exit 1 ;;
+esac
 
 if [ -z "${ZENTERM_BIN:-}" ]; then
   cargo build --release --locked --package zenterm-app
@@ -34,6 +43,9 @@ install -Dm755 "$ZENTERM_BIN" "$DEB/usr/bin/zenterm"
 install -Dm644 "assets/$APP.desktop" "$DEB/usr/share/applications/$APP.desktop"
 install -Dm644 "assets/$APP.svg" "$DEB/usr/share/icons/hicolor/scalable/apps/$APP.svg"
 install -Dm644 LICENSE "$DEB/usr/share/doc/zenterm/copyright"
+# With these two, apt finds later versions by itself (scripts/apt-repo.sh).
+install -Dm644 assets/debian/zenterm.sources "$DEB/etc/apt/sources.list.d/zenterm.sources"
+install -Dm644 "$APT_KEY" "$DEB/usr/share/keyrings/zenterm-archive-keyring.gpg"
 printf 'zenterm (%s) stable; urgency=medium\n\n  * Changes: https://github.com/taliyuh/zenterm/releases\n\n -- %s  %s\n' \
   "$VERSION" "$MAINTAINER" "$(LC_ALL=C date -R)" | gzip -9n >"$DEB/usr/share/doc/zenterm/changelog.gz"
 
@@ -46,6 +58,8 @@ DEPENDS=$(cd "$WORK" && dpkg-shlibdeps -O "$DEB/usr/bin/zenterm" 2>/dev/null |
 [ -n "$DEPENDS" ] || { echo "dpkg-shlibdeps found no dependencies" >&2; exit 1; }
 
 mkdir -p "$DEB/DEBIAN"
+install -m755 assets/debian/preinst assets/debian/postrm "$DEB/DEBIAN/"
+echo /etc/apt/sources.list.d/zenterm.sources >"$DEB/DEBIAN/conffiles"
 cat >"$DEB/DEBIAN/control" <<CONTROL
 Package: zenterm
 Version: $VERSION

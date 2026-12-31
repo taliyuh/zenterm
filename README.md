@@ -136,7 +136,7 @@ These are recordings of the real app. Only the files and names in them are made 
 sudo apt install ~/Downloads/zenterm_0.1.0_amd64.deb
 ```
 
-zenterm is now in your app menu.
+zenterm is now in your app menu. Every version after 0.1.0 gets its updates together with the rest of your system.
 
 <details>
 <summary><b>Arch and other new systems</b></summary>
@@ -208,12 +208,22 @@ Delete that file to go back.
 <summary><b>Update or remove it</b></summary>
 <br>
 
-zenterm never checks for updates by itself. New versions are on the [releases page](https://github.com/taliyuh/zenterm/releases), and you install them the same way. If you built it yourself, run `git pull && ./install.sh` in the `zenterm` folder.
-
-To remove the `.deb`:
+zenterm never checks for updates by itself. If you installed the `.deb`, apt does it, together with the rest of your system:
 
 ```bash
-sudo apt remove zenterm
+sudo apt update && sudo apt upgrade
+```
+
+For this, the `.deb` adds the zenterm package source to apt, and the key that proves an update is genuine. If you don’t want it, delete `/etc/apt/sources.list.d/zenterm.sources`. It stays deleted.
+
+**Version 0.1.0 can’t do this yet.** If you have it, install the next `.deb` from the [releases page](https://github.com/taliyuh/zenterm/releases) by hand, once. After that, updates come through apt.
+
+If you used the `.tar.gz`, install the new one from the releases page the same way. If you built zenterm yourself, run `git pull && ./install.sh` in the `zenterm` folder.
+
+To remove the `.deb`, and the package source with it:
+
+```bash
+sudo apt purge zenterm
 ```
 
 To remove any other install:
@@ -281,7 +291,7 @@ cargo test --workspace
 cargo run --release -p zenterm-app
 ```
 
-[`scripts/package.sh`](scripts/package.sh) makes the `.deb` and the `.tar.gz`, and [`scripts/guibench.sh`](scripts/guibench.sh) measures speed and memory.
+[`scripts/package.sh`](scripts/package.sh) makes the `.deb` and the `.tar.gz`, [`scripts/apt-repo.sh`](scripts/apt-repo.sh) the apt repository, and [`scripts/guibench.sh`](scripts/guibench.sh) measures speed and memory.
 
 <details>
 <summary><b>Where the numbers come from</b></summary>
